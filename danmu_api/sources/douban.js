@@ -1,7 +1,7 @@
 import BaseSource from './base.js';
 import { log } from "../utils/log-util.js";
 import { getDoubanDetail, searchDoubanTitles, searchDoubanTitlesByPublic } from "../utils/douban-util.js";
-import { titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
+import { titleMatches, getExplicitSeasonNumber, filterBySeasonKeepingMixedTypes } from "../utils/common-util.js";
 
 // =====================
 // 获取豆瓣源播放链接
@@ -139,16 +139,17 @@ export default class DoubanSource extends BaseSource {
     // 提取搜索词中的明确季度信息或使用传入的季度参数
     const resolvedQuerySeason = querySeason !== null ? querySeason : getExplicitSeasonNumber(queryTitle);
 
-    // 初始列表预过滤机制：若用户指定了季度，优先检查结果中是否已包含匹配项
+    // 初始列表预过滤机制：若用户指定了季度，按媒体大类分组做季预过滤（避免跨类型误剪枝）
     if (resolvedQuerySeason !== null) {
-      const seasonFiltered = filteredAnimes.filter(anime => {
-        const titleToCheck = anime?.target?.title || "";
-        const s = extractSeasonNumberFromAnimeTitle(titleToCheck).season;
-        return s === resolvedQuerySeason || (resolvedQuerySeason === 1 && s === null);
-      });
+      const { items: seasonFiltered, filtered } = filterBySeasonKeepingMixedTypes(
+        filteredAnimes,
+        resolvedQuerySeason,
+        anime => anime?.target?.title || "",
+        anime => anime?.type_name || ""
+      );
 
       // 如果已命中目标，减少详情请求量
-      if (seasonFiltered.length > 0) {
+      if (filtered) {
         filteredAnimes = seasonFiltered;
         log("info", `[douban] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
       }

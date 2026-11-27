@@ -741,21 +741,26 @@ export function hasLegacySeasonPreference(title, season) {
 }
 
 // 通过 title 查询优选 animeId（按 season 维度）
+// 第 4 个返回值 isSeasonExact 标识是否精准命中指定季度偏好（default 回退不视为精确同季偏好，避免误锁续季）
 export function getPreferAnimeId(title, season = null) {
   const value = globals.lastSelectMap.get(title);
   if (!value) {
-    return [null, null, null];
+    return [null, null, null, false];
   }
 
   const seasonKey = season === null ? 'default' : String(season);
   const preferBySeason = value.preferBySeason || {};
   const sourceBySeason = value.sourceBySeason || {};
 
+  const hasExactSeason = season === null
+    ? Boolean(preferBySeason.default ?? value.prefer)
+    : Object.prototype.hasOwnProperty.call(preferBySeason, seasonKey);
+
   const prefer = preferBySeason[seasonKey] ?? preferBySeason.default ?? value.prefer ?? null;
   const source = sourceBySeason[seasonKey] ?? sourceBySeason.default ?? value.source ?? null;
   const offsets = value.offsets || null;
 
-  return [prefer, source, offsets];
+  return [prefer, source, offsets, hasExactSeason];
 }
 
 // 清理所有过期的 IP 记录（超过 1 分钟没有请求的 IP）

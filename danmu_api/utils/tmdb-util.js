@@ -823,3 +823,130 @@ export async function getTmdbSeasonBoundaries(title, searchFn = searchBangumiDat
     return null;
   }
 }
+
+// =====================
+// 按需 TMDB 季元数据增强（带内存 TTL 缓存）
+// =====================
+
+const TMDB_SERIES_META_CACHE = new Map();
+const TMDB_SERIES_META_TTL_MS = 30 * 60 * 1000;
+const TMDB_SERIES_META_MAX_SIZE = 200;
+
+export function clearTmdbSeriesMetaCache() {
+  TMDB_SERIES_META_CACHE.clear();
+}
+
+/**
+ * 按需获取 TMDB 剧集元数据（含是否为动画、每季年份、副标题、集数与累计起始集号）
+ * 仅在配置了 TMDB_API_KEY 且存在多候选歧义/续季场景时调用，连续追剧命中内存缓存
+ * @param {string} title - 搜索标题
+ * @param {number|null} year - 可选参考年份
+ * @returns {Promise<{tmdbId:number, name:string, isAnimation:boolean, firstAirYear:number|null, seasons:Array}|null>}
+ */
+export async function getTmdbSeriesMatchMeta(title, year = null) {
+  if (!globals.tmdbApiKey || !globals.matchUseTmdbMeta || !title) {
+    return null;
+  }
+
+  const cleanTitle = cleanSearchQuery(String(title).trim());
+  if (!cleanTitle) return null;
+
+  const cacheKey = `${cleanTitle.toLowerCase()}::${year || ''}`;
+  const cached = TMDB_SERIES_META_CACHE.get(cacheKey);
+  if (cached && (Date.now() - cached.timestamp) < TMDB_SERIES_META_TTL_MS) {
+    return cached.data;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3000);
+
+  try {
+    const searchResp = await searchTmdbTitles(cleanTitle, 'tv', { page: 1, signal: controller.signal });
+    const rawData = typeof searchResp?.data === 'string' ? JSON.parse(searchResp.data) : searchResp?.data;
+    const results = Array.isArray(rawData?.results) ? rawData.results : [];
+    if (results.length === 0) {
+      TMDB_SERIES_META_CACHE.set(cacheKey, { data: null, timestamp: Date.now() });
+      return null;
+    }
+
+    const cleanNorm = cleanTitle.toLowerCase().replace(/\s+/g, '');
+    let best = null;
+    let bestScore = -1;
+
+    for (const item of results) {
+      const name = String(item.name || item.original_name || '').trim();
+      if (!name) continue;
+      const itemNorm = name.toLowerCase().replace(/\s+/g, '');
+
+      let score = 0;
+      if (itemNorm === cleanNorm) score += 100;
+      else if (itemNorm.includes(cleanNorm) || cleanNorm.includes(itemNorm)) score += 60;
+      else score += 10;
+
+      const airYearMatch = String(item.first_air_date || '').match(/^(\d{4})/);
+      const itemYear = airYearMatch ? parseInt(airYearMatch[1], 10) : null;
+      if (year && itemYear) {
+        if (itemYear === year) score += 50;
+        else if (Math.abs(itemYear - year) <= 1) score += 20;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+
+    if (!best) return null;
+
+    const detailResp = await tmdbApiGet(`tv/${best.id}?api_key=${globals.tmdbApiKey}&language=zh-CN`, { signal: controller.signal });
+    const detail = typeof detailResp?.data === 'string' ? JSON.parse(detailResp.data) : detailResp?.data;
+    if (!detail) return null;
+
+    const genreIds = Array.isArray(detail.genres)
+      ? detail.genres.map(g => g.id)
+      : (Array.isArray(best.genre_ids) ? best.genre_ids : []);
+    const isAnimation = genreIds.includes(16);
+    const firstAirMatch = String(detail.first_air_date || best.first_air_date || '').match(/^(\d{4})/);
+    const firstAirYear = firstAirMatch ? parseInt(firstAirMatch[1], 10) : null;
+
+    const rawSeasons = Array.isArray(detail.seasons) ? detail.seasons : [];
+    const sortedSeasons = rawSeasons
+      .filter(s => Number(s.season_number) > 0 && Number(s.episode_count) > 0)
+      .sort((a, b) => Number(a.season_number) - Number(b.season_number));
+
+    let cumulative = 1;
+    const seasons = sortedSeasons.map(s => {
+      const airMatch = String(s.air_date || '').match(/^(\d{4})/);
+      const epCount = Number(s.episode_count) || 0;
+      const entry = {
+        seasonNumber: Number(s.season_number),
+        name: String(s.name || '').trim(),
+        airYear: airMatch ? parseInt(airMatch[1], 10) : null,
+        episodeCount: epCount,
+        cumulativeStartEpisode: cumulative
+      };
+      cumulative += epCount;
+      return entry;
+    });
+
+    const meta = {
+      tmdbId: detail.id || best.id,
+      name: String(detail.name || best.name || cleanTitle),
+      isAnimation,
+      firstAirYear,
+      seasons
+    };
+
+    if (TMDB_SERIES_META_CACHE.size >= TMDB_SERIES_META_MAX_SIZE) {
+      const oldestKey = TMDB_SERIES_META_CACHE.keys().next().value;
+      TMDB_SERIES_META_CACHE.delete(oldestKey);
+    }
+    TMDB_SERIES_META_CACHE.set(cacheKey, { data: meta, timestamp: Date.now() });
+    return meta;
+  } catch (error) {
+    log('warn', `[system] [tmdb] 按需获取季元数据失败，降级继续匹配: ${error.message}`);
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}

@@ -33,10 +33,98 @@ export const extractEpisodeTitle = (title) => {
 // 正则表达式：提取anime标题中的内容
 export const extractAnimeTitle = (str) => str.split('(')[0].trim();
 
-// 提取年份的辅助函数
+// 提取年份的辅助函数（兼容英文和中文括号）
 export function extractYear(animeTitle) {
-  const match = animeTitle.match(/\((\d{4})\)/);
-  return match ? parseInt(match[1]) : null;
+  if (!animeTitle) return null;
+  const match = String(animeTitle).match(/[（(](\d{4})[)）]/);
+  return match ? parseInt(match[1], 10) : null;
+}
+
+/**
+ * 综合提取动漫条目的发行年份
+ * 优先从标题括号中提取，缺失时回退到 startDate 前 4 位
+ * @param {Object} anime - 动漫条目对象
+ * @returns {number|null} 年份或 null
+ */
+export function extractAnimeYear(anime) {
+  if (!anime || typeof anime !== 'object') return null;
+  const titleYear = extractYear(anime.animeTitle || anime.title || '');
+  if (titleYear) return titleYear;
+  const startMatch = String(anime.startDate || '').match(/^(19\d{2}|20\d{2})/);
+  return startMatch ? parseInt(startMatch[1], 10) : null;
+}
+
+/**
+ * 将原始媒体类型字符串归类为粗粒度大类，用于多类型源站预过滤隔离
+ * @param {string} rawType - 原始类型或分类名称
+ * @returns {'anime'|'series'|'movie'|'variety'|'other'} 媒体大类
+ */
+function normalizePreFilterCategory(rawType) {
+  const text = String(rawType || '').toLowerCase();
+  if (!text) return 'other';
+  if (/(动画|动漫|日番|国漫|番剧|anime|animation|bangumi|ova|oad)/.test(text)) return 'anime';
+  if (/(电影|剧场|movie|film)/.test(text)) return 'movie';
+  if (/(综艺|真人秀|variety)/.test(text)) return 'variety';
+  if (/(电视|剧集|国产剧|日韩剧|欧美剧|美剧|韩剧|日剧|港剧|台剧|短剧|series|drama|tv)/.test(text)) return 'series';
+  return 'other';
+}
+
+/**
+ * 按媒体大类分组执行季度预过滤
+ * 避免“真人剧第2季”的存在导致同名的无季号“动漫年番/副标题季”在详情拉取前被误剪枝
+ * @param {Array} items - 候选项数组
+ * @param {number|null} resolvedQuerySeason - 目标季度
+ * @param {Function} getTitle - 提取项标题的函数
+ * @param {Function|null} getType - 提取项媒体类型的函数
+ * @returns {{ items: Array, filtered: boolean }} 过滤后的结果及是否发生剪枝
+ */
+export function filterBySeasonKeepingMixedTypes(items, resolvedQuerySeason, getTitle, getType = null) {
+  if (!Array.isArray(items) || items.length === 0 || resolvedQuerySeason === null || resolvedQuerySeason === undefined) {
+    return { items: Array.isArray(items) ? items : [], filtered: false };
+  }
+
+  const matchesSeason = (item) => {
+    const title = getTitle ? getTitle(item) : '';
+    const s = extractSeasonNumberFromAnimeTitle(title).season;
+    return s === resolvedQuerySeason || (resolvedQuerySeason === 1 && s === null);
+  };
+
+  if (typeof getType !== 'function') {
+    const seasonFiltered = items.filter(matchesSeason);
+    if (seasonFiltered.length > 0) {
+      return { items: seasonFiltered, filtered: seasonFiltered.length < items.length };
+    }
+    return { items, filtered: false };
+  }
+
+  const groups = new Map();
+  for (const item of items) {
+    const category = normalizePreFilterCategory(getType(item));
+    if (!groups.has(category)) groups.set(category, []);
+    groups.get(category).push(item);
+  }
+
+  // 仅单一类别时直接执行原有逻辑
+  if (groups.size <= 1) {
+    const seasonFiltered = items.filter(matchesSeason);
+    if (seasonFiltered.length > 0) {
+      return { items: seasonFiltered, filtered: seasonFiltered.length < items.length };
+    }
+    return { items, filtered: false };
+  }
+
+  // 多媒体大类并存时，按组各自保留命中项或整组兜底，再按原始顺序重建列表
+  const keptSet = new Set();
+  for (const groupItems of groups.values()) {
+    const matched = groupItems.filter(matchesSeason);
+    const chosen = matched.length > 0 ? matched : groupItems;
+    for (const item of chosen) {
+      keptSet.add(item);
+    }
+  }
+
+  const result = items.filter(item => keptSet.has(item));
+  return { items: result, filtered: result.length < items.length };
 }
 
 export function convertChineseNumber(chineseNumber) {

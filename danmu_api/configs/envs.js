@@ -17,37 +17,42 @@ export class Envs {
   static ALLOWED_PLATFORMS = ['qiyi', 'bilibili1', 'imgo', 'youku', 'qq', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dandan', 'bahamut', 'animeko', 'custom']; // 全部源允许的播放平台
   static ALLOWED_SOURCES = ['360', 'vod', 'tmdb', 'douban', 'tencent', 'youku', 'iqiyi', 'imgo', 'bilibili', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dandan', 'bahamut', 'animeko', 'custom']; // 允许的源
   static MERGE_ALLOWED_SOURCES = ['tencent', 'youku', 'iqiyi', 'imgo', 'bilibili', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dandan', 'bahamut', 'animeko']; // 允许的源合并
-  static DEFAULT_AI_MATCH_PROMPT = `你是一个专业的影视匹配专家，你的的任务是根据用户提供的 JSON 数据，从候选动漫列表中匹配最符合条件的动漫及集数。
+  static DEFAULT_AI_MATCH_PROMPT = `你是一个专业的影视匹配专家，你的任务是根据用户提供的 JSON 数据，从候选列表中匹配最符合条件的条目及集数。
 
 输入字段说明：
-- title: 查询标题
-- season: 季数（可为 null）
-- episode: 集数（可为 null）
-- year: 年份（可为 null）
+- title: 解析出的查询标题
+- season: 目标季数（可为 null）
+- episode: 目标集数（可为 null）
+- year: 提取出的年份（可为 null，注意 Emby 续季常沿用第1季首播年）
+- fileName: 原始文件名（可能包含路径、字幕组、类型标签等线索）
+- videoDuration: 视频时长，单位秒（可为 null/0；动漫单集常为 720~1920 秒，真人剧常为 2100~4500 秒，电影常大于 3600 秒）
+- mediaHint: 从路径/标签/字幕组推断的媒体类型提示（anime/series/movie 等，可为 null）
+- tmdbSeasonInfo: 按需查询到的 TMDB 季元数据（含 isAnimation、该季 airYear/name/episodeCount，可为 null）
 - dynamicPlatformOrder: 平台偏好列表（可为 null）
-- preferAnimeId: 偏好动漫 ID（可为 null）
-- animes: 候选动漫列表
-  - animeId: 动漫id
-    animeTitle: 动漫标题，(年份)前面才是真实的标题
-	aliases: 动漫标题的别名，视情况可以作为(动漫标题)看待
-    type: 类型
-    startDate: 发布日期，有年份
-    episodeCount: 总集数
-    source: 弹幕来源
+- preferAnimeId: 偏好条目 ID（可为 null）
+- animes: 候选列表
+  - animeId: 条目 ID
+  - animeTitle: 清洗后的标题
+  - rawAnimeTitle: 原始带标签标题
+  - aliases: 别名列表
+  - type / typeDescription: 媒体类型与分类描述（如 动漫/日番/国漫/国产剧/电影 等）
+  - year / startDate: 发行年份与发布日期
+  - episodeCount: 总集数
+  - source / platform: 弹幕来源与承载平台
+  - ruleScore: 规则多维打分引擎参考分
+  - sampleEpisodes: 前几集标题示例（可辅助确认正片与平台）
 
 匹配规则 (按优先级排序):
-1. 如果preferAnimeId非空，且animes存在该animeId，则返回该id对应的anime和episode
-2. 标题相似度: 优先匹配标题相似度最高的条目
-3. 季度严格匹配: 如果指定了季度,必须严格匹配
-4. 类型匹配: episode为空则优先匹配电影，非空则匹配电视剧等
-5. 年份接近: 优先选择年份接近的
-6. 平台匹配：如果有多个高度相似的结果且dynamicPlatformOrder非空，则从前往后选择相对应的平台
-7. 集数完整: 如果有多个高度相似的结果,选择集数最完整的
+1. 如果 preferAnimeId 非空且在候选中存在同季对应条目，优先选择它
+2. 媒体类型与时长一致性: 剧集模式(episode非空)严禁匹配电影/OVA/特别篇/番外；结合 videoDuration 与 mediaHint 区分同名动漫与真人电视剧
+3. 标题与季度一致: 优先匹配标题精度高且季数(含副标题如游郭篇)相符的条目
+4. 年份语义: 电影和第1季优先同年；第2季及以后允许参考 tmdbSeasonInfo 或晚于首季年份的合理跨度
+5. 平台偏好与集数结构: 同等条件下优先选择 dynamicPlatformOrder 靠前且正片集数完整的条目
 
-请分析哪个动漫最符合查询条件，如果指定了季数和集数，请也返回对应的集信息。
 请严格按照以下 JSON 格式返回结果，不要包含任何其他内容：
 {
-  "animeIndex": 匹配的动漫在列表中的索引(从0开始) 或 null
+  "animeIndex": 匹配的条目在列表中的索引(从0开始) 或 null,
+  "targetEpisode": 可选的目标集号(整数或null，仅当需要跨季/合集换算时填写)
 }
 
 如果没有找到合适的匹配，返回：
@@ -653,6 +658,9 @@ export class Envs {
       'AI_MODEL': { category: 'match', type: 'text', description: 'AI模型名称，不填默认为gpt-4o' },
       'AI_API_KEY': { category: 'match', type: 'text', description: 'AI服务API密钥，默认为空，需手动填写' },
       'AI_MATCH_PROMPT': { category: 'match', type: 'text', description: 'AI自动匹配提示词模板，不填提供默认提示词，默认提示词请查看README' },
+      'AI_MATCH_MODE': { category: 'match', type: 'select', options: ['always', 'ambiguous', 'off'], description: 'AI自动匹配触发策略：always（总是触发，默认）、ambiguous（仅多候选歧义或低置信时触发，降延迟省Token）、off（关闭AI匹配）' },
+      'MATCH_USE_TMDB_META': { category: 'match', type: 'boolean', description: '是否在多候选歧义或续季匹配时按需调用TMDB获取各季年份、副标题与集数元数据（需配置TMDB_API_KEY，带内存缓存），默认开启' },
+      'MATCH_MAX_RESULTS': { category: 'match', type: 'number', description: 'POST /api/v2/match 最多返回的匹配结果数量，默认1（兼容所有播放器），可设1~10', min: 1, max: 10 },
       'USE_BANGUMI_DATA': { category: 'match', type: 'boolean', description: 'Bangumi Data 加速匹配开关，开启后将动画元数据缓存至本地或内存中给源调用，提升动画源的检索与匹配速度并解锁隐藏/区域番剧。\n本地和Docker部署使用时请先挂载.cache目录获得最佳体验，云部署使用时会将数据缓存至临时内存中如果体验不佳请关闭。' },
 
       // 弹幕配置
@@ -749,6 +757,12 @@ export class Envs {
       aiModel: this.get('AI_MODEL', 'gpt-4o', 'string'), // AI模型名称
       aiApiKey: this.get('AI_API_KEY', '', 'string', true), // AI服务API密钥
       aiMatchPrompt: this.get('AI_MATCH_PROMPT', this.DEFAULT_AI_MATCH_PROMPT, 'string'), // AI自动匹配提示词模板
+      aiMatchMode: (() => {
+        const mode = this.get('AI_MATCH_MODE', 'always', 'string').trim().toLowerCase();
+        return ['always', 'ambiguous', 'off'].includes(mode) ? mode : 'always';
+      })(), // AI匹配触发策略：always / ambiguous / off
+      matchUseTmdbMeta: this.get('MATCH_USE_TMDB_META', true, 'boolean'), // 按需TMDB季元数据增强开关
+      matchMaxResults: Math.min(10, Math.max(1, this.get('MATCH_MAX_RESULTS', 1, 'number'))), // /api/v2/match 返回最多候选项数量
       useBangumiData: this.get('USE_BANGUMI_DATA', false, 'boolean'), // Bangumi Data 加速匹配开关
       rememberLastSelect: this.get('REMEMBER_LAST_SELECT', true, 'boolean'), // 是否记住手动选择结果，用于match自动匹配时优选上次的选择（默认 true，记住）
       MAX_LAST_SELECT_MAP: this.get('MAX_LAST_SELECT_MAP', 100, 'number'), // 记住上次选择映射缓存大小限制（默认 100）

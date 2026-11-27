@@ -4,6 +4,8 @@ import { HTML_TEMPLATE } from "../ui/template.js";
 import { formatLogMessage, log } from "../utils/log-util.js";
 import { HandlerFactory } from "../configs/handlers/handler-factory.js";
 import { clearBangumiDataCache, initBangumiData } from "../utils/bangumi-data-util.js";
+import { clearTmdbSeriesMetaCache } from "../utils/tmdb-util.js";
+import { clearAiMatchCache } from "./dandan-api.js";
 
 const UI_THEMES = new Set([
   'lavender', 'shinyo', 'sakura', 'tianyi', 'hatsune', 'sakuragi', 'violet', 'amber'
@@ -185,6 +187,8 @@ export async function handleClearCache() {
     globals.searchCache = new Map();
     globals.commentCache = new Map();
     globals.requestHistory = new Map();
+    clearTmdbSeriesMetaCache();
+    clearAiMatchCache();
 
     try {
       // 清理 Bangumi-Data 内存与磁盘缓存

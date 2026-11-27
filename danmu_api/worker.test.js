@@ -5,13 +5,14 @@ dotenv.config();
 import test from 'node:test';
 import assert from 'node:assert';
 import { handleRequest } from './worker.js';
-import { extractTitleSeasonEpisode, getBangumi, getComment, getCommentByUrl, matchAnime, searchAnime, buildSearchAnimeUrl } from "./apis/dandan-api.js";
+import { extractTitleSeasonEpisode, getBangumi, getComment, getCommentByUrl, matchAnime, matchSeason, searchAnime, buildSearchAnimeUrl } from "./apis/dandan-api.js";
 import { handleFavoriteRefresh } from './apis/favorite-api.js';
 import { handleClearCache } from './apis/system-api.js';
 import { getRedisCaches, getRedisKey, pingRedis, setRedisKey, setRedisKeyWithExpiry, updateRedisCaches } from "./utils/redis-util.js";
 import { getLocalRedisKey, setLocalRedisKey, setLocalRedisKeyWithExpiry } from "./utils/local-redis-util.js";
 import { getImdbepisodes } from "./utils/imdb-util.js";
-import { getTMDBChineseTitle, getTmdbJpDetail, searchTmdbTitles } from "./utils/tmdb-util.js";
+import { clearTmdbSeriesMetaCache, getTMDBChineseTitle, getTmdbJpDetail, searchTmdbTitles } from "./utils/tmdb-util.js";
+import { filterBySeasonKeepingMixedTypes } from "./utils/common-util.js";
 import { getDoubanDetail, getDoubanInfoByImdbId, searchDoubanTitles } from "./utils/douban-util.js";
 import AIClient from './utils/ai-util.js';
 import RenrenSource from "./sources/renren.js";
@@ -1002,6 +1003,492 @@ test('worker.js API endpoints', async (t) => {
       assert.doesNotThrow(() => new Function(systemSettingsJsContent));
       assert.doesNotThrow(() => new Function(previewJsContent));
       assert.match(previewJsContent, /AUTO_MATCH_MAPPING_TABLE/);
+    });
+  });
+
+  await t.test('Emby multi-candidate match optimization', async t => {
+    const buildAnime = ({
+      animeId,
+      animeTitle,
+      type = 'tvseries',
+      typeDescription = '电视剧',
+      startDate = '2020-01-01T00:00:00.000Z',
+      episodeCount = 12,
+      source = 'tencent',
+      platformTag = 'qq',
+      aliases = [],
+      customLinks = null
+    }) => ({
+      animeId,
+      bangumiId: String(animeId),
+      animeTitle,
+      type,
+      typeDescription,
+      imageUrl: 'https://example.com/poster.jpg',
+      startDate,
+      episodeCount: customLinks ? customLinks.length : episodeCount,
+      rating: 0,
+      isFavorited: true,
+      source,
+      aliases,
+      links: customLinks || Array.from({ length: episodeCount }, (_, i) => ({
+        id: animeId * 1000 + i + 1,
+        url: `https://example.com/${animeId}/ep${i + 1}`,
+        title: `【${platformTag}】 第${i + 1}集`
+      }))
+    });
+
+    const runEmbyMatch = async (env, payload, candidatesBySource) => {
+      resetFavoriteState({ LOG_LEVEL: 'error', ...env });
+      clearTmdbSeriesMetaCache();
+
+      const originalSearch = TencentSource.prototype.search;
+      const originalHandleAnimes = TencentSource.prototype.handleAnimes;
+      const originalBiliSearch = BilibiliSource.prototype.search;
+      const originalBiliHandleAnimes = BilibiliSource.prototype.handleAnimes;
+
+      const makeHandler = (sourceName) => async (_raw, _title, results, details) => {
+        const list = candidatesBySource[sourceName] || [];
+        for (const item of list) {
+          results.push(item);
+          details.set(`bangumi:${sourceName}:${item.bangumiId}`, item);
+        }
+      };
+
+      TencentSource.prototype.search = async (kw) => [{ kw }];
+      TencentSource.prototype.handleAnimes = makeHandler('tencent');
+      BilibiliSource.prototype.search = async (kw) => [{ kw }];
+      BilibiliSource.prototype.handleAnimes = makeHandler('bilibili');
+
+      try {
+        const request = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        return parseResponse(await matchAnime(new URL(request.url), request, '127.0.0.1'));
+      } finally {
+        TencentSource.prototype.search = originalSearch;
+        TencentSource.prototype.handleAnimes = originalHandleAnimes;
+        BilibiliSource.prototype.search = originalBiliSearch;
+        BilibiliSource.prototype.handleAnimes = originalBiliHandleAnimes;
+      }
+    };
+
+    await t.test('parses Emby naming formats including paths, bracket years, and fansub tags', async () => {
+      resetSearchState();
+      let parsed = await extractTitleSeasonEpisode('凡人修仙传 (2020) - S01E01 - 初入江湖.mkv');
+      assert.deepEqual({ title: parsed.title, season: parsed.season, episode: parsed.episode, year: parsed.year }, {
+        title: '凡人修仙传', season: 1, episode: 1, year: 2020
+      });
+
+      parsed = await extractTitleSeasonEpisode('庆余年 (2019) S02E05.mp4');
+      assert.deepEqual({ title: parsed.title, season: parsed.season, episode: parsed.episode, year: parsed.year }, {
+        title: '庆余年', season: 2, episode: 5, year: 2019
+      });
+
+      parsed = await extractTitleSeasonEpisode('动漫/鬼灭之刃 (2019)/Season 2/[ANi] 鬼灭之刃 - 03 [1080P].mp4');
+      assert.deepEqual({ title: parsed.title, season: parsed.season, episode: parsed.episode, year: parsed.year }, {
+        title: '鬼灭之刃', season: 2, episode: 3, year: 2019
+      });
+
+      parsed = await extractTitleSeasonEpisode('庆余年 第2季 第05集.mp4');
+      assert.equal(parsed.title, '庆余年');
+      assert.equal(parsed.season, 2);
+      assert.equal(parsed.episode, 5);
+    });
+
+    await t.test('avoids multi-season year trap when Emby carries S01 premiere year for S02', async () => {
+      const s1 = buildAnime({
+        animeId: 80101,
+        animeTitle: '庆余年(2019)【国产剧】from tencent',
+        typeDescription: '国产剧',
+        startDate: '2019-11-26T00:00:00.000Z',
+        episodeCount: 46
+      });
+      const s2 = buildAnime({
+        animeId: 80102,
+        animeTitle: '庆余年第二季(2024)【国产剧】from tencent',
+        typeDescription: '国产剧',
+        startDate: '2024-05-16T00:00:00.000Z',
+        episodeCount: 36
+      });
+
+      const body = await runEmbyMatch(
+        { SOURCE_ORDER: 'tencent' },
+        { fileName: '庆余年 (2019) - S02E01.mkv', videoDuration: 2700 },
+        { tencent: [s2, s1] }
+      );
+
+      assert.equal(body.isMatched, true);
+      assert.equal(body.matches[0].animeId, 80102);
+      assert.equal(body.matches[0].episodeId, 80102001);
+    });
+
+    await t.test('disambiguates same-title anime vs live-action drama by year, videoDuration, and path/fansub', async () => {
+      const anime2020 = buildAnime({
+        animeId: 80201,
+        animeTitle: '凡人修仙传(2020)【国漫】from bilibili',
+        type: 'anime',
+        typeDescription: '国漫',
+        startDate: '2020-07-25T00:00:00.000Z',
+        episodeCount: 24,
+        source: 'bilibili',
+        platformTag: 'bilibili1'
+      });
+      const drama2025 = buildAnime({
+        animeId: 80202,
+        animeTitle: '凡人修仙传(2025)【国产剧】from tencent',
+        type: 'tvseries',
+        typeDescription: '国产剧',
+        startDate: '2025-07-27T00:00:00.000Z',
+        episodeCount: 30,
+        source: 'tencent',
+        platformTag: 'qq'
+      });
+
+      // 1. 按年份区分（真人剧在 sourceOrder 靠前的位置，测试年份也能逆转选对）
+      let body = await runEmbyMatch(
+        { SOURCE_ORDER: 'tencent,bilibili' },
+        { fileName: '凡人修仙传 (2020) S01E05.mp4' },
+        { tencent: [drama2025], bilibili: [anime2020] }
+      );
+      assert.equal(body.matches[0].animeId, 80201);
+
+      // 2. 无年份时按 videoDuration 区分（21 分钟命中动漫，45 分钟命中真人剧）
+      body = await runEmbyMatch(
+        { SOURCE_ORDER: 'tencent,bilibili' },
+        { fileName: '凡人修仙传 S01E05.mp4', videoDuration: 1260 },
+        { tencent: [drama2025], bilibili: [anime2020] }
+      );
+      assert.equal(body.matches[0].animeId, 80201);
+
+      body = await runEmbyMatch(
+        { SOURCE_ORDER: 'bilibili,tencent' },
+        { fileName: '凡人修仙传 S01E05.mp4', videoDuration: 2700 },
+        { tencent: [drama2025], bilibili: [anime2020] }
+      );
+      assert.equal(body.matches[0].animeId, 80202);
+
+      // 3. 按字幕组标签区分
+      body = await runEmbyMatch(
+        { SOURCE_ORDER: 'tencent,bilibili' },
+        { fileName: '[ANi] 凡人修仙传 - 05 [1080P].mp4' },
+        { tencent: [drama2025], bilibili: [anime2020] }
+      );
+      assert.equal(body.matches[0].animeId, 80201);
+    });
+
+    await t.test('prevents newer movie or special from hijacking TV series episodes', async () => {
+      const movie2025 = buildAnime({
+        animeId: 80301,
+        animeTitle: '鬼灭之刃 剧场版(2025)【电影】from tencent',
+        type: 'movie',
+        typeDescription: '电影',
+        startDate: '2025-07-18T00:00:00.000Z',
+        episodeCount: 1,
+        customLinks: [{ id: 80301001, url: 'https://example.com/movie', title: '【qq】 剧场版' }]
+      });
+      const special2024 = buildAnime({
+        animeId: 80302,
+        animeTitle: '鬼灭之刃 特别篇1(2024)【动漫】from tencent',
+        type: 'anime',
+        typeDescription: '动漫',
+        startDate: '2024-02-01T00:00:00.000Z',
+        episodeCount: 1
+      });
+      const tv2019 = buildAnime({
+        animeId: 80303,
+        animeTitle: '鬼灭之刃(2019)【日番】from bilibili',
+        type: 'anime',
+        typeDescription: '日番',
+        startDate: '2019-04-06T00:00:00.000Z',
+        episodeCount: 26,
+        source: 'bilibili',
+        platformTag: 'bilibili1'
+      });
+
+      const body = await runEmbyMatch(
+        { SOURCE_ORDER: 'tencent,bilibili', PLATFORM_ORDER: 'qq,bilibili1' },
+        { fileName: '鬼灭之刃 S01E01.mkv', videoDuration: 1420 },
+        { tencent: [movie2025, special2024], bilibili: [tv2019] }
+      );
+
+      assert.equal(body.isMatched, true);
+      assert.equal(body.matches[0].animeId, 80303);
+    });
+
+    await t.test('fixes matchSeason false positives and supports Roman numerals & case-insensitivity', () => {
+      assert.equal(matchSeason({ animeTitle: '斗破苍穹之三年之约(2021)' }, '斗破苍穹', 3), false);
+      assert.equal(matchSeason({ animeTitle: '仙逆 特别篇2(2024)' }, '仙逆', 2), false);
+      assert.equal(matchSeason({ animeTitle: 'OVERLORD II(2018)' }, 'Overlord', 2), true);
+      assert.equal(matchSeason({ animeTitle: 'OVERLORD Ⅳ(2022)' }, 'Overlord', 4), true);
+    });
+
+    await t.test('uses TMDB season metadata for subtitle seasons and reverse collection mapping', async () => {
+      const demonSlayerS1 = buildAnime({
+        animeId: 80401,
+        animeTitle: '鬼灭之刃(2019)【日番】from bilibili',
+        type: 'anime',
+        typeDescription: '日番',
+        startDate: '2019-04-06T00:00:00.000Z',
+        episodeCount: 26,
+        source: 'bilibili',
+        platformTag: 'bilibili1'
+      });
+      const demonSlayerYuukaku = buildAnime({
+        animeId: 80402,
+        animeTitle: '鬼灭之刃 游郭篇(2021)【日番】from bilibili',
+        type: 'anime',
+        typeDescription: '日番',
+        startDate: '2021-12-05T00:00:00.000Z',
+        episodeCount: 11,
+        source: 'bilibili',
+        platformTag: 'bilibili1'
+      });
+
+      const fanrenCollection = buildAnime({
+        animeId: 80403,
+        animeTitle: '凡人修仙传(2020)【国漫】from bilibili',
+        type: 'anime',
+        typeDescription: '国漫',
+        startDate: '2020-07-25T00:00:00.000Z',
+        episodeCount: 120,
+        source: 'bilibili',
+        platformTag: 'bilibili1'
+      });
+
+      await withMockFetch(async (url) => {
+        if (url.includes('search/tv') && url.includes(encodeURIComponent('鬼灭之刃'))) {
+          return mockJsonResponse({
+            results: [{ id: 85937, name: '鬼灭之刃', first_air_date: '2019-04-06', genre_ids: [16] }]
+          }, url);
+        }
+        if (url.includes('/tv/85937')) {
+          return mockJsonResponse({
+            id: 85937,
+            name: '鬼灭之刃',
+            first_air_date: '2019-04-06',
+            genres: [{ id: 16 }],
+            seasons: [
+              { season_number: 1, name: '第 1 季', air_date: '2019-04-06', episode_count: 26 },
+              { season_number: 2, name: '游郭篇', air_date: '2021-12-05', episode_count: 11 }
+            ]
+          }, url);
+        }
+        if (url.includes('search/tv') && url.includes(encodeURIComponent('凡人修仙传'))) {
+          return mockJsonResponse({
+            results: [{ id: 106423, name: '凡人修仙传', first_air_date: '2020-07-25', genre_ids: [16] }]
+          }, url);
+        }
+        if (url.includes('/tv/106423')) {
+          return mockJsonResponse({
+            id: 106423,
+            name: '凡人修仙传',
+            first_air_date: '2020-07-25',
+            genres: [{ id: 16 }],
+            seasons: [
+              { season_number: 1, name: '第 1 季', air_date: '2020-07-25', episode_count: 17 },
+              { season_number: 2, name: '第 2 季', air_date: '2021-11-14', episode_count: 55 },
+              { season_number: 3, name: '第 3 季', air_date: '2023-07-30', episode_count: 48 }
+            ]
+          }, url);
+        }
+        throw new Error(`Unexpected TMDB fetch: ${url}`);
+      }, async () => {
+        // 1. 副标题季匹配（鬼灭之刃 S02E01 -> 游郭篇）
+        const res1 = await runEmbyMatch(
+          { SOURCE_ORDER: 'bilibili', TMDB_API_KEY: 'mock-tmdb-key', MATCH_USE_TMDB_META: 'true' },
+          { fileName: '鬼灭之刃 (2019) S02E01.mkv' },
+          { bilibili: [demonSlayerS1, demonSlayerYuukaku] }
+        );
+        assert.equal(res1.isMatched, true);
+        assert.equal(res1.matches[0].animeId, 80402);
+
+        // 2. 反向合集映射（凡人修仙传 S03E05 -> 17 + 55 + 5 = 第77集）
+        const res2 = await runEmbyMatch(
+          { SOURCE_ORDER: 'bilibili', TMDB_API_KEY: 'mock-tmdb-key', MATCH_USE_TMDB_META: 'true' },
+          { fileName: '凡人修仙传 (2020) S03E05.mkv', videoDuration: 1200 },
+          { bilibili: [fanrenCollection] }
+        );
+        assert.equal(res2.isMatched, true);
+        assert.equal(res2.matches[0].animeId, 80403);
+        assert.equal(res2.matches[0].episodeId, 80403077);
+      });
+    });
+
+    await t.test('respects AI_MATCH_MODE=ambiguous, enriches prompt context, and caches AI choice', async () => {
+      const originalAiAsk = AIClient.prototype.ask;
+      let aiCallCount = 0;
+      let capturedPrompt = null;
+
+      AIClient.prototype.ask = async (prompt) => {
+        aiCallCount++;
+        capturedPrompt = JSON.parse(prompt);
+        return JSON.stringify({ animeIndex: 1 });
+      };
+
+      const clearCandidate = buildAnime({
+        animeId: 80501,
+        animeTitle: '唯一正片(2024)【国产剧】from tencent',
+        typeDescription: '国产剧',
+        startDate: '2024-01-01T00:00:00.000Z',
+        episodeCount: 24
+      });
+      const ambiguousA = buildAnime({
+        animeId: 80502,
+        animeTitle: '暗影传说(2024)【动漫】from tencent',
+        type: 'anime',
+        typeDescription: '动漫',
+        startDate: '2024-01-01T00:00:00.000Z',
+        episodeCount: 24
+      });
+      const ambiguousB = buildAnime({
+        animeId: 80503,
+        animeTitle: '暗影传说(2024)【动漫】from bilibili',
+        type: 'anime',
+        typeDescription: '动漫',
+        startDate: '2024-01-01T00:00:00.000Z',
+        episodeCount: 24,
+        source: 'bilibili',
+        platformTag: 'bilibili1'
+      });
+
+      const originalSearch = TencentSource.prototype.search;
+      const originalHandle = TencentSource.prototype.handleAnimes;
+      const originalBiliSearch = BilibiliSource.prototype.search;
+      const originalBiliHandle = BilibiliSource.prototype.handleAnimes;
+
+      try {
+        resetFavoriteState({ SOURCE_ORDER: 'tencent,bilibili', AI_MATCH_MODE: 'ambiguous', LOG_LEVEL: 'error' });
+        Globals.aiValid = true;
+
+        TencentSource.prototype.search = async () => [{}];
+        BilibiliSource.prototype.search = async () => [{}];
+
+        let scenario = 'clear';
+        TencentSource.prototype.handleAnimes = async (_r, _t, res, det) => {
+          const item = scenario === 'clear' ? clearCandidate : ambiguousA;
+          res.push(item);
+          det.set(`bangumi:tencent:${item.bangumiId}`, item);
+        };
+        BilibiliSource.prototype.handleAnimes = async (_r, _t, res, det) => {
+          if (scenario === 'ambiguous') {
+            res.push(ambiguousB);
+            det.set(`bangumi:bilibili:${ambiguousB.bangumiId}`, ambiguousB);
+          }
+        };
+
+        // 1. 高置信单候选在 ambiguous 模式下不触发 AI
+        let req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ fileName: '唯一正片 (2024) S01E01.mkv' })
+        });
+        let body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(body.matches[0].animeId, 80501);
+        assert.equal(aiCallCount, 0);
+
+        // 2. 分差接近的多候选触发 AI，且传递富上下文；连播 E02 命中 AI 缓存
+        scenario = 'ambiguous';
+        req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ fileName: '暗影传说 (2024) S01E01.mkv', videoDuration: 1500 })
+        });
+        body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(aiCallCount, 1);
+        assert.equal(body.matches[0].animeId, 80503);
+        assert.equal(capturedPrompt.videoDuration, 1500);
+        assert.equal(capturedPrompt.animes[1].sampleEpisodes.length, 3);
+
+        req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ fileName: '暗影传说 (2024) S01E02.mkv', videoDuration: 1500 })
+        });
+        body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(aiCallCount, 1);
+        assert.equal(body.matches[0].episodeId, 80503002);
+      } finally {
+        AIClient.prototype.ask = originalAiAsk;
+        TencentSource.prototype.search = originalSearch;
+        TencentSource.prototype.handleAnimes = originalHandle;
+        BilibiliSource.prototype.search = originalBiliSearch;
+        BilibiliSource.prototype.handleAnimes = originalBiliHandle;
+        Globals.aiValid = false;
+      }
+    });
+
+    await t.test('supports MATCH_MAX_RESULTS, prevents default preference cross-season lock, and keeps mixed-type source pre-filter safe', async () => {
+      const s1 = buildAnime({
+        animeId: 80601,
+        animeTitle: '长安十二时辰(2019)【国产剧】from tencent',
+        typeDescription: '国产剧',
+        startDate: '2019-06-27T00:00:00.000Z',
+        episodeCount: 48
+      });
+      const s2 = buildAnime({
+        animeId: 80602,
+        animeTitle: '长安十二时辰 第二季(2025)【国产剧】from bilibili',
+        typeDescription: '国产剧',
+        startDate: '2025-01-01T00:00:00.000Z',
+        episodeCount: 24,
+        source: 'bilibili',
+        platformTag: 'bilibili1'
+      });
+
+      // default 偏好指向 S01 时，匹配 S02 不应被误锁回 S01
+      resetFavoriteState({ SOURCE_ORDER: 'tencent,bilibili', MATCH_MAX_RESULTS: '3', LOG_LEVEL: 'error' });
+      Globals.lastSelectMap.set('长安十二时辰', {
+        animeIds: [80601],
+        preferBySeason: { default: 80601 },
+        sourceBySeason: { default: 'tencent' }
+      });
+
+      const originalSearch = TencentSource.prototype.search;
+      const originalHandle = TencentSource.prototype.handleAnimes;
+      const originalBiliSearch = BilibiliSource.prototype.search;
+      const originalBiliHandle = BilibiliSource.prototype.handleAnimes;
+      TencentSource.prototype.search = async () => [{}];
+      TencentSource.prototype.handleAnimes = async (_r, _t, res, det) => {
+        res.push(s1);
+        det.set(`bangumi:tencent:${s1.bangumiId}`, s1);
+      };
+      BilibiliSource.prototype.search = async () => [{}];
+      BilibiliSource.prototype.handleAnimes = async (_r, _t, res, det) => {
+        res.push(s2);
+        det.set(`bangumi:bilibili:${s2.bangumiId}`, s2);
+      };
+
+      try {
+        const req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ fileName: '长安十二时辰 S02E03.mkv' })
+        });
+        const body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(body.isMatched, true);
+        assert.equal(body.matches[0].animeId, 80602);
+        assert.equal(body.matches.length, 2);
+      } finally {
+        TencentSource.prototype.search = originalSearch;
+        TencentSource.prototype.handleAnimes = originalHandle;
+        BilibiliSource.prototype.search = originalBiliSearch;
+        BilibiliSource.prototype.handleAnimes = originalBiliHandle;
+      }
+
+      // 混合媒体类型源季预过滤：电视剧第2季不应剪掉无季号动漫年番
+      const mixedItems = [
+        { title: '凡人修仙传', type: '动漫' },
+        { title: '凡人修仙传 第一季', type: '电视剧' },
+        { title: '凡人修仙传 第二季', type: '电视剧' }
+      ];
+      const { items: kept } = filterBySeasonKeepingMixedTypes(mixedItems, 2, x => x.title, x => x.type);
+      assert.deepEqual(kept.map(x => `${x.title}:${x.type}`), [
+        '凡人修仙传:动漫',
+        '凡人修仙传 第二季:电视剧'
+      ]);
     });
   });
 
