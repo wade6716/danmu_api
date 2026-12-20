@@ -5,6 +5,7 @@ import { formatLogMessage, log } from "../utils/log-util.js";
 import { HandlerFactory } from "../configs/handlers/handler-factory.js";
 import { clearBangumiDataCache, initBangumiData } from "../utils/bangumi-data-util.js";
 import { clearTmdbSeriesMetaCache } from "../utils/tmdb-util.js";
+import { clearDoubanProviderMetaCache } from "../utils/douban-util.js";
 import { clearAiMatchCache } from "./dandan-api.js";
 
 const UI_THEMES = new Set([
@@ -83,9 +84,22 @@ export function handleConfig(hasPermission = false) {
     });
   }
   
+  const capabilities = {
+    protocolVersion: "2.1",
+    structuredMatch: true,
+    providerIdMatch: true,
+    softPlatformWeighting: true,
+    episodeMeta: true,
+    durationFilter: true,
+    timelineAlign: true,
+    sourceBreakdown: true,
+    chConvert: true
+  };
+
   return jsonResponse({
     message: "Welcome to the LogVar Danmu API server",
     version: globals.VERSION,
+    capabilities,
     envs: previewEnvVars, // 配置预览使用
     categorizedEnvVars: categorizedVars,
     envVarConfig: envVarConfig,
@@ -188,6 +202,7 @@ export async function handleClearCache() {
     globals.commentCache = new Map();
     globals.requestHistory = new Map();
     clearTmdbSeriesMetaCache();
+    clearDoubanProviderMetaCache();
     clearAiMatchCache();
 
     try {

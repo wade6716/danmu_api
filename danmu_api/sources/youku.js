@@ -3,6 +3,7 @@ import { globals } from '../configs/globals.js';
 import { log } from "../utils/log-util.js";
 import { buildQueryString, httpGet, httpPost } from "../utils/http-util.js";
 import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, filterBySeasonKeepingMixedTypes } from "../utils/common-util.js";
+import { classifyEpisodeType, detectShortOutlierEpisodes, extractCanonicalEpisodeNumber, parseDurationToSeconds } from "../utils/episode-meta-util.js";
 import { md5, convertToAsciiSum } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
@@ -257,12 +258,20 @@ export default class YoukuSource extends BaseSource {
           let links = [];
           for (const ep of formattedEps) {
             const fullUrl = ep.link || `https://v.youku.com/v_show/id_${ep.vid}.html`;
+            const fullTitle = `【youku】 ${ep.title}`;
+            const episodeType = classifyEpisodeType(fullTitle, { badge: ep.category || '' });
+            const parsedEpisodeNumber = extractCanonicalEpisodeNumber(fullTitle, episodeType);
             links.push({
               "name": ep.episodeIndex.toString(),
               "url": fullUrl,
-              "title": `【youku】 ${ep.title}`
+              "title": fullTitle,
+              "platform": "youku",
+              "duration": ep.duration ?? null,
+              "episodeType": episodeType,
+              "parsedEpisodeNumber": parsedEpisodeNumber
             });
           }
+          detectShortOutlierEpisodes(links);
 
           if (links.length > 0) {
             const numericAnimeId = convertToAsciiSum(anime.mediaId);
@@ -313,7 +322,9 @@ export default class YoukuSource extends BaseSource {
         vid: ep.id,
         title: title,
         episodeIndex: episodeIndex,
-        link: ep.link
+        link: ep.link,
+        duration: parseDurationToSeconds(ep.duration),
+        category: ep.category || ''
       };
     });
 

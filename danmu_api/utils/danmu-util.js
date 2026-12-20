@@ -192,7 +192,46 @@ export function limitDanmusByCount(filteredDanmus, danmuLimit) {
   return result;
 }
 
-export function convertToDanmakuJson(contents, platform) {
+/**
+ * 解析最终生效的简繁转换函数：请求级 chConvert 优先于全局环境变量
+ * 弹弹play规范：0=不转换，1=转换为简体，2=转换为繁体
+ * @param {number|string|null|undefined} chConvert
+ * @returns {{ converter: Function|null, targetLabel: string|null }}
+ */
+function resolveTextConverter(chConvert) {
+  if (chConvert !== null && chConvert !== undefined && chConvert !== '') {
+    const mode = Number(chConvert);
+    if (mode === 1) return { converter: simplized, targetLabel: '简体字' };
+    if (mode === 2) return { converter: traditionalized, targetLabel: '繁体字' };
+    if (mode === 0) return { converter: null, targetLabel: null };
+  }
+  if (globals.danmuSimplifiedTraditional === 'simplified') {
+    return { converter: simplized, targetLabel: '简体字' };
+  }
+  if (globals.danmuSimplifiedTraditional === 'traditional') {
+    return { converter: traditionalized, targetLabel: '繁体字' };
+  }
+  return { converter: null, targetLabel: null };
+}
+
+/**
+ * 对已格式化的弹幕数组按请求级 chConvert 做轻量浅拷贝转换（不污染原缓存）
+ * @param {Array} comments
+ * @param {number|string|null|undefined} chConvert
+ * @returns {Array}
+ */
+export function applyChConvertIfNeeded(comments, chConvert) {
+  if (!Array.isArray(comments) || comments.length === 0) return comments;
+  if (chConvert === null || chConvert === undefined || chConvert === '') return comments;
+  const mode = Number(chConvert);
+  if (mode !== 1 && mode !== 2) return comments;
+  const converter = mode === 1 ? simplized : traditionalized;
+  return comments.map(item => (
+    item && typeof item.m === 'string' ? { ...item, m: converter(item.m) } : item
+  ));
+}
+
+export function convertToDanmakuJson(contents, platform, options = {}) {
   let danmus = [];
   let cidCounter = 1;
   let isMultiSource = false; // 用于记录当前弹幕集合是否为多源组合
@@ -292,19 +331,14 @@ export function convertToDanmakuJson(contents, platform) {
     danmus.push({ p: attributes, m, cid: cidCounter++, like: item?.like });
   }
 
-  // 文本字段归一化为 m 后统一转换，确保所有来源及输入格式行为一致。
-  const textConverter = globals.danmuSimplifiedTraditional === 'simplified'
-    ? simplized
-    : globals.danmuSimplifiedTraditional === 'traditional'
-      ? traditionalized
-      : null;
+  // 文本字段归一化为 m 后统一转换，确保所有来源及输入格式行为一致（支持请求级 chConvert 覆盖）
+  const { converter: textConverter, targetLabel } = resolveTextConverter(options?.chConvert);
 
   if (textConverter) {
     danmus = danmus.map(danmu => ({
       ...danmu,
       m: typeof danmu.m === 'string' ? textConverter(danmu.m) : danmu.m
     }));
-    const targetLabel = globals.danmuSimplifiedTraditional === 'simplified' ? '简体字' : '繁体字';
     log("info", `[system] [danmu] [danmu convert] 转换了 ${danmus.length} 条弹幕为${targetLabel}`);
   }
 

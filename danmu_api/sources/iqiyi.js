@@ -2,6 +2,7 @@ import BaseSource from './base.js';
 import { log } from "../utils/log-util.js";
 import { buildQueryString, httpGet} from "../utils/http-util.js";
 import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, filterBySeasonKeepingMixedTypes } from "../utils/common-util.js";
+import { classifyEpisodeType, detectShortOutlierEpisodes, extractCanonicalEpisodeNumber, parseDurationToSeconds } from "../utils/episode-meta-util.js";
 import { md5, convertToAsciiSum, decodeHtmlEntities, base64ToBytes, decompressBrotli, utf8BytesToString } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
@@ -384,7 +385,8 @@ export default class IqiyiSource extends BaseSource {
                     id: tvid,
                     title: title,
                     order: order !== undefined ? order : allEpisodes.length,
-                    link: pageUrl
+                    link: pageUrl,
+                    duration: parseDurationToSeconds(epData.duration || epData.time_length || epData.play_time)
                   });
                 }
               }
@@ -462,7 +464,8 @@ export default class IqiyiSource extends BaseSource {
                       id: tvid,
                       title: title,
                       order: order,
-                      link: pageUrl
+                      link: pageUrl,
+                      duration: parseDurationToSeconds(epData.duration || epData.time_length || epData.play_time)
                     });
                   }
                 }
@@ -800,12 +803,20 @@ export default class IqiyiSource extends BaseSource {
           const links = [];
           for (const ep of eps) {
             const fullUrl = ep.link || `https://www.iqiyi.com/v_${anime.mediaId}.html`;
+            const fullTitle = `【qiyi】 ${ep.title}`;
+            const episodeType = classifyEpisodeType(fullTitle);
+            const parsedEpisodeNumber = extractCanonicalEpisodeNumber(fullTitle, episodeType);
             links.push({
               "name": ep.order.toString(),
               "url": fullUrl,
-              "title": `【qiyi】 ${ep.title}`
+              "title": fullTitle,
+              "platform": "iqiyi",
+              "duration": ep.duration ?? null,
+              "episodeType": episodeType,
+              "parsedEpisodeNumber": parsedEpisodeNumber
             });
           }
+          detectShortOutlierEpisodes(links);
 
           if (links.length > 0) {
             const numericAnimeId = convertToAsciiSum(anime.mediaId);

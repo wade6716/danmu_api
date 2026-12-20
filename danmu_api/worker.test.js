@@ -12,7 +12,9 @@ import { getRedisCaches, getRedisKey, pingRedis, setRedisKey, setRedisKeyWithExp
 import { getLocalRedisKey, setLocalRedisKey, setLocalRedisKeyWithExpiry } from "./utils/local-redis-util.js";
 import { getImdbepisodes } from "./utils/imdb-util.js";
 import { clearTmdbSeriesMetaCache, getTMDBChineseTitle, getTmdbJpDetail, searchTmdbTitles } from "./utils/tmdb-util.js";
-import { filterBySeasonKeepingMixedTypes } from "./utils/common-util.js";
+import { filterBySeasonKeepingMixedTypes, normalizePlatformName } from "./utils/common-util.js";
+import { classifyEpisodeType, detectShortOutlierEpisodes, normalizeCanonicalPlatform, parseDurationToSeconds } from "./utils/episode-meta-util.js";
+import { estimateCrossSourceOffset, isDurationCompatible, MERGE_DELIMITER } from "./utils/merge-util.js";
 import { getDoubanDetail, getDoubanInfoByImdbId, searchDoubanTitles } from "./utils/douban-util.js";
 import AIClient from './utils/ai-util.js';
 import RenrenSource from "./sources/renren.js";
@@ -1489,6 +1491,515 @@ test('worker.js API endpoints', async (t) => {
         '凡人修仙传:动漫',
         '凡人修仙传 第二季:电视剧'
       ]);
+    });
+  });
+
+  await t.test('Nocta protocol v2.1 & matching upgrades', async t => {
+    const buildDetailedAnime = ({
+      animeId,
+      bangumiId = String(animeId),
+      animeTitle,
+      type = '电视剧',
+      typeDescription = type,
+      startDate = '2023-01-01T00:00:00.000Z',
+      source = 'tencent',
+      aliases = [],
+      links = []
+    }) => ({
+      animeId,
+      bangumiId,
+      animeTitle,
+      type,
+      typeDescription,
+      imageUrl: 'https://img.example.com/poster.jpg',
+      startDate,
+      episodeCount: links.length,
+      rating: 0,
+      isFavorited: true,
+      source,
+      aliases,
+      links
+    });
+
+    await t.test('supports structured POST /api/v2/match without fileName, duration reranking, and rich summary fields', async () => {
+      const cutVersion = buildDetailedAnime({
+        animeId: 81001,
+        animeTitle: '三体(2023)【电视剧】from bilibili',
+        source: 'bilibili',
+        aliases: ['Three-Body'],
+        links: [
+          { name: '1', id: 8100101, title: '【bilibili1】 第1集', url: 'https://www.bilibili.com/bangumi/play/ep101', platform: 'bilibili', duration: 1500, episodeType: 'main', parsedEpisodeNumber: 1 },
+          { name: '2', id: 8100102, title: '【bilibili1】 第2集', url: 'https://www.bilibili.com/bangumi/play/ep102', platform: 'bilibili', duration: 1500, episodeType: 'main', parsedEpisodeNumber: 2 }
+        ]
+      });
+      const fullVersion = buildDetailedAnime({
+        animeId: 81002,
+        animeTitle: '三体(2023)【电视剧】from tencent',
+        source: 'tencent',
+        aliases: ['Three-Body'],
+        links: [
+          { name: '1', id: 8100201, title: '【qq】 第1集 科学边界', url: 'https://v.qq.com/x/cover/santi/ep1.html', platform: 'qq', duration: 2718, episodeType: 'main', parsedEpisodeNumber: 1 },
+          { name: '2', id: 8100202, title: '【qq】 第2集', url: 'https://v.qq.com/x/cover/santi/ep2.html', platform: 'qq', duration: 2720, episodeType: 'main', parsedEpisodeNumber: 2 }
+        ]
+      });
+      const remakeOld = buildDetailedAnime({
+        animeId: 81003,
+        animeTitle: '三体(1999)【电影】from tencent',
+        type: '电影',
+        typeDescription: '电影',
+        startDate: '1999-01-01T00:00:00.000Z',
+        source: 'tencent',
+        links: [
+          { name: '1', id: 8100301, title: '【qq】 正片', url: 'https://v.qq.com/x/cover/old/ep1.html', platform: 'qq', duration: 5400, episodeType: 'main', parsedEpisodeNumber: 1 }
+        ]
+      });
+
+      const originalSearch = TencentSource.prototype.search;
+      const originalHandle = TencentSource.prototype.handleAnimes;
+      try {
+        resetSearchState();
+        Globals.init({ SOURCE_ORDER: 'tencent', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0' });
+        Globals.animes = [];
+        Globals.episodeIds = [];
+        Globals.searchCache = new Map();
+        Globals.commentCache = new Map();
+        // 预设 fullVersion 第 1 集有缓存弹幕数
+        Globals.commentCache.set('https://v.qq.com/x/cover/santi/ep1.html', {
+          comments: Array.from({ length: 120 }, (_, i) => ({ cid: i + 1, p: `${i}.00,1,16777215,[qq]`, m: `弹幕${i}` })),
+          timestamp: Date.now()
+        });
+
+        TencentSource.prototype.search = async () => [{}];
+        TencentSource.prototype.handleAnimes = async (_raw, _kw, res, det) => {
+          for (const item of [cutVersion, fullVersion, remakeOld]) {
+            res.push(item);
+            addAnime(item, det);
+          }
+        };
+
+        const req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            title: '三体',
+            originalTitle: 'Three-Body',
+            mediaType: 'episode',
+            year: 2023,
+            season: 1,
+            episode: 1,
+            videoDuration: 2715,
+            maxMatches: 3
+          })
+        });
+        const res = await matchAnime(new URL(req.url), req, '127.0.0.1');
+        assert.equal(res.status, 200);
+        const body = await parseResponse(res);
+        assert.equal(body.isMatched, true);
+        assert.equal(body.matches.length, 2); // 电影 1999 被过滤/低分淘汰
+        assert.equal(body.matches[0].animeId, 81002); // 片长 2718s 胜出 1500s 删减版
+        assert.equal(body.matches[0].platform, 'qq');
+        assert.equal(body.matches[0].episodeNumber, 1);
+        assert.equal(body.matches[0].episodeType, 'main');
+        assert.equal(body.matches[0].videoDuration, 2718);
+        assert.equal(body.matches[0].commentCount, 120);
+        assert.ok(body.matches[0].confidence >= 0.7 && body.matches[0].confidence <= 1);
+      } finally {
+        TencentSource.prototype.search = originalSearch;
+        TencentSource.prototype.handleAnimes = originalHandle;
+      }
+    });
+
+    await t.test('enriches search/anime and bangumi/:id summary fields while keeping bangumi episodeNumber string', async () => {
+      const anime = buildDetailedAnime({
+        animeId: 81101,
+        animeTitle: '测试剧集 第二季(2024)【动漫】from bilibili',
+        type: '动漫',
+        typeDescription: '动漫',
+        startDate: '2024-04-01T00:00:00.000Z',
+        source: 'bilibili',
+        aliases: ['Test Show S2', '測試劇集'],
+        links: [
+          { name: '1', id: 8110101, title: '【bilibili1】 第1话', url: 'https://www.bilibili.com/bangumi/play/ep901', platform: 'bilibili', duration: 1440, episodeType: 'main', parsedEpisodeNumber: 1 },
+          { name: '2', id: 8110102, title: '【bilibili1】 PV1 预告', url: 'https://www.bilibili.com/bangumi/play/ep902', platform: 'bilibili', duration: 90, episodeType: 'preview', parsedEpisodeNumber: null }
+        ]
+      });
+
+      const originalSearch = BilibiliSource.prototype.search;
+      const originalHandle = BilibiliSource.prototype.handleAnimes;
+      try {
+        resetSearchState();
+        Globals.init({ SOURCE_ORDER: 'bilibili', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0' });
+        Globals.animes = [];
+        Globals.episodeIds = [];
+        Globals.searchCache = new Map();
+        Globals.commentCache = new Map();
+
+        BilibiliSource.prototype.search = async () => [{}];
+        BilibiliSource.prototype.handleAnimes = async (_raw, _kw, res, det) => {
+          res.push(anime);
+          addAnime(anime, det);
+        };
+
+        const searchRes = await searchAnime(new URL('http://localhost/api/v2/search/anime?keyword=测试剧集'));
+        const searchBody = await parseResponse(searchRes);
+        assert.equal(searchBody.animes.length, 1);
+        assert.equal(searchBody.animes[0].year, 2024);
+        assert.equal(searchBody.animes[0].seasonNumber, 2);
+        assert.equal(searchBody.animes[0].totalEpisodes, 2);
+        assert.deepEqual(searchBody.animes[0].platforms, ['bilibili']);
+        assert.deepEqual(searchBody.animes[0].aliases, ['Test Show S2', '測試劇集']);
+
+        const bangumiRes = await getBangumi('/api/v2/bangumi/81101');
+        const bangumiBody = await parseResponse(bangumiRes);
+        assert.equal(bangumiBody.success, true);
+        assert.equal(bangumiBody.bangumi.episodes.length, 2);
+        // 原 episodeNumber 保持 string 兼容弹弹play生态
+        assert.equal(typeof bangumiBody.bangumi.episodes[0].episodeNumber, 'string');
+        assert.equal(bangumiBody.bangumi.episodes[0].parsedEpisodeNumber, 1);
+        assert.equal(bangumiBody.bangumi.episodes[0].episodeType, 'main');
+        assert.equal(bangumiBody.bangumi.episodes[0].platform, 'bilibili');
+        assert.equal(bangumiBody.bangumi.episodes[0].videoDuration, 1440);
+        assert.equal(bangumiBody.bangumi.episodes[0].commentCount, null);
+        assert.equal(bangumiBody.bangumi.episodes[1].episodeType, 'preview');
+        assert.equal(bangumiBody.bangumi.episodes[1].parsedEpisodeNumber, null);
+      } finally {
+        BilibiliSource.prototype.search = originalSearch;
+        BilibiliSource.prototype.handleAnimes = originalHandle;
+      }
+    });
+
+    await t.test('supports canonical platform normalization, soft weighting fallback, zero-comment demotion, and strictPlatform', async () => {
+      assert.equal(normalizePlatformName('bilibili'), 'bilibili1');
+      assert.equal(normalizePlatformName('iqiyi'), 'qiyi');
+      assert.equal(normalizePlatformName('tencent'), 'qq');
+      assert.equal(normalizePlatformName('mgtv'), 'imgo');
+      assert.equal(normalizeCanonicalPlatform('bilibili1&qiyi'), 'bilibili&iqiyi');
+
+      const qqAnime = buildDetailedAnime({
+        animeId: 81201,
+        animeTitle: '庆余年(2019)【电视剧】from tencent',
+        source: 'tencent',
+        links: [
+          { name: '1', id: 8120101, title: '【qq】 第1集', url: 'https://v.qq.com/x/cover/qyn/ep1.html', platform: 'qq', duration: 2700, episodeType: 'main', parsedEpisodeNumber: 1 },
+          { name: '2', id: 8120102, title: '【qq】 第2集', url: 'https://v.qq.com/x/cover/qyn/ep2.html', platform: 'qq', duration: 2700, episodeType: 'main', parsedEpisodeNumber: 2 }
+        ]
+      });
+      const biliAnime = buildDetailedAnime({
+        animeId: 81202,
+        animeTitle: '庆余年(2019)【电视剧】from bilibili',
+        source: 'bilibili',
+        links: [
+          { name: '1', id: 8120201, title: '【bilibili1】 第1集', url: 'https://www.bilibili.com/bangumi/play/ep81201', platform: 'bilibili', duration: 2700, episodeType: 'main', parsedEpisodeNumber: 1 },
+          { name: '2', id: 8120202, title: '【bilibili1】 第2集', url: 'https://www.bilibili.com/bangumi/play/ep81202', platform: 'bilibili', duration: 2700, episodeType: 'main', parsedEpisodeNumber: 2 }
+        ]
+      });
+
+      const originalSearch = TencentSource.prototype.search;
+      const originalHandle = TencentSource.prototype.handleAnimes;
+      try {
+        resetSearchState();
+        Globals.init({ SOURCE_ORDER: 'tencent', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0' });
+        Globals.animes = [];
+        Globals.episodeIds = [];
+        Globals.searchCache = new Map();
+        Globals.commentCache = new Map();
+
+        TencentSource.prototype.search = async () => [{}];
+        TencentSource.prototype.handleAnimes = async (_raw, _kw, res, det) => {
+          for (const item of [qqAnime, biliAnime]) {
+            res.push(item);
+            addAnime(item, det);
+          }
+        };
+
+        // 1. 首选规范名 bilibili，正常加权排第一
+        let req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ fileName: '庆余年 S01E01 @bilibili', maxMatches: 2 })
+        });
+        let body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(body.matches[0].platform, 'bilibili');
+
+        // 2. 首选 iqiyi 无版权时，默认软加权自动降级返回其他平台正片
+        req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: '庆余年', season: 1, episode: 1, preferredPlatform: 'iqiyi' })
+        });
+        body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(body.isMatched, true);
+        assert.ok(['qq', 'bilibili'].includes(body.matches[0].platform));
+
+        // 3. 显式 strictPlatform: true 时严格硬过滤，返回未匹配
+        req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: '庆余年', season: 1, episode: 1, preferredPlatform: 'iqiyi', strictPlatform: true })
+        });
+        body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(body.isMatched, false);
+        assert.equal(body.matches.length, 0);
+
+        // 4. 首选 bilibili 已知缓存 0 弹幕时，自动降权让有弹幕的 qq 胜出
+        Globals.commentCache.set('https://www.bilibili.com/bangumi/play/ep81201', { comments: [], timestamp: Date.now() });
+        Globals.commentCache.set('https://v.qq.com/x/cover/qyn/ep1.html', {
+          comments: Array.from({ length: 80 }, (_, i) => ({ cid: i + 1, p: `${i}.00,1,16777215,[qq]`, m: `m${i}` })),
+          timestamp: Date.now()
+        });
+        req = new Request('http://localhost/api/v2/match', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: '庆余年', season: 1, episode: 1, preferredPlatform: 'bilibili', maxMatches: 2 })
+        });
+        body = await parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        assert.equal(body.matches[0].platform, 'qq');
+      } finally {
+        TencentSource.prototype.search = originalSearch;
+        TencentSource.prototype.handleAnimes = originalHandle;
+      }
+    });
+
+    await t.test('filters mismatched duration sub-sources, supports withRelated/chConvert/sources, and estimates cross-source offset', async () => {
+      // 1. 单元测试时长兼容门限与波峰互相关偏移估计
+      assert.equal(isDurationCompatible(1440, 1480).compatible, true);
+      assert.equal(isDurationCompatible(1620, 1440).compatible, false);
+
+      // 构造 200 条带显著高能波峰的弹幕，副源整体延迟 +45s
+      const refDanmus = [];
+      const shiftedDanmus = [];
+      const peakCenters = [120, 450, 820, 1150];
+      for (let i = 0; i < 200; i++) {
+        const center = peakCenters[i % peakCenters.length];
+        const t = center + ((i * 7) % 15);
+        refDanmus.push({ p: `${t.toFixed(2)},1,16777215,[bilibili]`, m: `A${i}` });
+        shiftedDanmus.push({ p: `${(t + 45).toFixed(2)},1,16777215,[qq]`, m: `B${i}` });
+      }
+      const est = estimateCrossSourceOffset(refDanmus, shiftedDanmus);
+      assert.ok(Math.abs(est.offsetSec - 45) <= 5, `Expected offset ~45s, got ${est.offsetSec}`);
+      assert.ok(est.confidence >= 0.7, `Expected high confidence, got ${est.confidence}`);
+
+      // 2. 端到端测试 GET /api/v2/comment/:id?targetDuration=1440&duration=true&chConvert=1
+      const originalBiliDanmu = BilibiliSource.prototype.getEpisodeDanmu;
+      const originalBiliFmt = BilibiliSource.prototype.formatComments;
+      const originalBiliSeg = BilibiliSource.prototype.getComments;
+      const originalQqDanmu = TencentSource.prototype.getEpisodeDanmu;
+      const originalQqFmt = TencentSource.prototype.formatComments;
+      const originalQqSeg = TencentSource.prototype.getComments;
+
+      try {
+        resetSearchState();
+        Globals.init({ LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', GROUP_MINUTE: '0' });
+        await handleClearCache();
+
+        BilibiliSource.prototype.getEpisodeDanmu = async () => [{ t: 10, m: '繁體測試彈幕' }];
+        BilibiliSource.prototype.formatComments = (raw) => raw.map(x => ({ p: `${x.t},1,16777215,[bilibili]`, m: x.m }));
+        BilibiliSource.prototype.getComments = async (_url, _plat, seg) => (seg ? { duration: 1445, segmentList: [] } : []);
+
+        TencentSource.prototype.getEpisodeDanmu = async () => [{ t: 15, m: '异构版本弹幕' }];
+        TencentSource.prototype.formatComments = (raw) => raw.map(x => ({ p: `${x.t},1,16777215,[qq]`, m: x.m }));
+        TencentSource.prototype.getComments = async (_url, _plat, seg) => (seg ? { duration: 1620, segmentList: [] } : []);
+
+        const mergedUrl = `bilibili:https://www.bilibili.com/bangumi/play/ep1${MERGE_DELIMITER}tencent:https://v.qq.com/x/cover/a/b.html`;
+        const ep = addEpisode(mergedUrl, '【bilibili1&qq】 第1集');
+
+        // 2a. 带 targetDuration=1440：tencent(1620s) 偏差 180s 被剔除，bilibili(1445s) 保留并繁转简
+        const req1 = new Request(`http://localhost/api/v2/comment/${ep.id}?format=json&duration=true&targetDuration=1440&chConvert=1`);
+        const res1 = await handleRequest(req1, { LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', GROUP_MINUTE: '0' }, 'node', '127.0.0.1');
+        const body1 = await parseResponse(res1);
+        assert.equal(res1.status, 200);
+        assert.equal(body1.videoDuration, 1445);
+        assert.equal(body1.count, 1);
+        assert.equal(body1.comments[0].m, '繁体测试弹幕');
+        assert.equal(body1.sources.length, 2);
+        assert.equal(body1.sources[0].platform, 'bilibili');
+        assert.equal(body1.sources[0].included, true);
+        assert.equal(body1.sources[1].platform, 'qq');
+        assert.equal(body1.sources[1].included, false);
+        assert.equal(body1.sources[1].filterReason, 'duration_mismatch');
+
+        // 2b. withRelated=false：仅拉主源 bilibili
+        const req2 = new Request(`http://localhost/api/v2/comment/${ep.id}?format=json&withRelated=false`);
+        const res2 = await handleRequest(req2, { LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', GROUP_MINUTE: '0' }, 'node', '127.0.0.1');
+        const body2 = await parseResponse(res2);
+        assert.equal(body2.sources.length, 1);
+        assert.equal(body2.sources[0].platform, 'bilibili');
+      } finally {
+        BilibiliSource.prototype.getEpisodeDanmu = originalBiliDanmu;
+        BilibiliSource.prototype.formatComments = originalBiliFmt;
+        BilibiliSource.prototype.getComments = originalBiliSeg;
+        TencentSource.prototype.getEpisodeDanmu = originalQqDanmu;
+        TencentSource.prototype.formatComments = originalQqFmt;
+        TencentSource.prototype.getComments = originalQqSeg;
+      }
+    });
+
+    await t.test('uses providerIds TMDB lookup for alias/subtitle season recall and detects short outlier trailers', async () => {
+      // 1. 异常短时长检测：24 分钟正片列表中 90 秒片花应标为 preview，而 3 分钟短剧不应误杀
+      const normalSeriesEps = [
+        { title: '【qq】 第1集', duration: 1440, episodeType: 'main' },
+        { title: '【qq】 第2集', duration: 1450, episodeType: 'main' },
+        { title: '【qq】 第3集', duration: 1435, episodeType: 'main' },
+        { title: '【qq】 第4集 精彩先看', duration: 90, episodeType: 'main' }
+      ];
+      detectShortOutlierEpisodes(normalSeriesEps);
+      assert.equal(normalSeriesEps[0].episodeType, 'main');
+      assert.equal(normalSeriesEps[3].episodeType, 'preview');
+
+      const shortDramaEps = [
+        { title: '【hongguo】 第1集', duration: 180, episodeType: 'main' },
+        { title: '【hongguo】 第2集', duration: 175, episodeType: 'main' },
+        { title: '【hongguo】 第3集', duration: 190, episodeType: 'main' },
+        { title: '【hongguo】 第4集', duration: 120, episodeType: 'main' }
+      ];
+      detectShortOutlierEpisodes(shortDramaEps);
+      assert.equal(shortDramaEps[3].episodeType, 'main');
+      assert.equal(parseDurationToSeconds('45:12'), 2712);
+      assert.equal(classifyEpisodeType('【qq】 第5集 抢先看'), 'preview');
+
+      // 2. providerIds.tmdb 直查解析中文译名与第 4 季副标题，实现英文/原名输入自动命中
+      const s4SubtitleAnime = buildDetailedAnime({
+        animeId: 81301,
+        animeTitle: '鬼灭之刃 柱训练篇(2024)【动漫】from bilibili',
+        type: '动漫',
+        typeDescription: '动漫',
+        startDate: '2024-05-12T00:00:00.000Z',
+        source: 'bilibili',
+        links: [
+          { name: '1', id: 8130101, title: '【bilibili1】 第1话', url: 'https://www.bilibili.com/bangumi/play/ep81301', platform: 'bilibili', duration: 1500, episodeType: 'main', parsedEpisodeNumber: 1 },
+          { name: '2', id: 8130102, title: '【bilibili1】 第2话', url: 'https://www.bilibili.com/bangumi/play/ep81302', platform: 'bilibili', duration: 1500, episodeType: 'main', parsedEpisodeNumber: 2 }
+        ]
+      });
+
+      const originalSearch = BilibiliSource.prototype.search;
+      const originalHandle = BilibiliSource.prototype.handleAnimes;
+      const searchedKeywords = [];
+
+      try {
+        resetSearchState();
+        Globals.init({ SOURCE_ORDER: 'bilibili', TMDB_API_KEY: 'mock-tmdb-key', MATCH_USE_TMDB_META: 'true', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0' });
+        await handleClearCache();
+
+        BilibiliSource.prototype.search = async (kw) => {
+          searchedKeywords.push(kw);
+          // 仅中文或季副标题有结果，模拟英文原名国内平台搜不到的场景
+          if (kw.includes('鬼灭之刃')) return [{}];
+          return [];
+        };
+        BilibiliSource.prototype.handleAnimes = async (raw, _kw, res, det) => {
+          if (raw && raw.length > 0) {
+            res.push(s4SubtitleAnime);
+            addAnime(s4SubtitleAnime, det);
+          }
+        };
+
+        const body = await withMockFetch(async (url) => {
+          if (String(url).includes('api.tmdb.org/3/tv/85937')) {
+            return mockJsonResponse({
+              id: 85937,
+              name: '鬼灭之刃',
+              original_name: '鬼滅の刃',
+              genres: [{ id: 16, name: '动画' }],
+              first_air_date: '2019-04-06',
+              alternative_titles: { results: [{ iso_3166_1: 'CN', title: '鬼灭之刃' }] },
+              seasons: [
+                { season_number: 1, name: '立志篇', air_date: '2019-04-06', episode_count: 26 },
+                { season_number: 2, name: '游郭篇', air_date: '2021-12-05', episode_count: 11 },
+                { season_number: 3, name: '锻刀村篇', air_date: '2023-04-09', episode_count: 11 },
+                { season_number: 4, name: '柱训练篇', air_date: '2024-05-12', episode_count: 8 }
+              ]
+            }, String(url));
+          }
+          throw new Error(`Unexpected fetch: ${url}`);
+        }, async () => {
+          const req = new Request('http://localhost/api/v2/match', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              title: 'Demon Slayer',
+              season: 4,
+              episode: 2,
+              providerIds: { tmdb: '85937' }
+            })
+          });
+          return parseResponse(await matchAnime(new URL(req.url), req, '127.0.0.1'));
+        });
+
+        assert.equal(body.isMatched, true);
+        assert.equal(body.matches[0].animeId, 81301);
+        assert.equal(body.matches[0].episodeNumber, 2);
+        assert.ok(searchedKeywords.some(kw => kw.includes('鬼灭之刃')));
+      } finally {
+        BilibiliSource.prototype.search = originalSearch;
+        BilibiliSource.prototype.handleAnimes = originalHandle;
+        clearTmdbSeriesMetaCache();
+      }
+    });
+
+    await t.test('enforces per-source search timeout, search Singleflight, and exposes GET /api/config capabilities', async () => {
+      const fastAnime = buildDetailedAnime({
+        animeId: 81401,
+        animeTitle: '快速命中剧(2025)【电视剧】from tencent',
+        source: 'tencent',
+        links: [{ name: '1', id: 8140101, title: '【qq】 第1集', url: 'https://v.qq.com/x/cover/fast/1.html', platform: 'qq', duration: 2400, episodeType: 'main', parsedEpisodeNumber: 1 }]
+      });
+
+      const originalQqSearch = TencentSource.prototype.search;
+      const originalQqHandle = TencentSource.prototype.handleAnimes;
+      const originalBiliSearch = BilibiliSource.prototype.search;
+      let qqSearchCalls = 0;
+
+      try {
+        resetSearchState();
+        Globals.init({ SOURCE_ORDER: 'tencent,bilibili', SOURCE_SEARCH_TIMEOUT: '1500', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0' });
+        await handleClearCache();
+
+        TencentSource.prototype.search = async () => {
+          qqSearchCalls++;
+          await new Promise(r => setTimeout(r, 30));
+          return [{}];
+        };
+        TencentSource.prototype.handleAnimes = async (_raw, _kw, res, det) => {
+          res.push(fastAnime);
+          addAnime(fastAnime, det);
+        };
+        // 模拟 bilibili 源长时间卡死，验证超时源不阻塞快速源返回（unref 防止拖慢测试进程退出）
+        BilibiliSource.prototype.search = () => new Promise(r => {
+          const timer = setTimeout(() => r([]), 5000);
+          if (typeof timer.unref === 'function') timer.unref();
+        });
+
+        const startedAt = Date.now();
+        // 同时并发发起两次相同搜索，验证 Singleflight 仅打上游 1 次且受 150ms 预算截断
+        const [resA, resB] = await Promise.all([
+          searchAnime(new URL('http://localhost/api/v2/search/anime?keyword=快速命中剧'), null, null, null, null, false, { timeoutMs: 150 }),
+          searchAnime(new URL('http://localhost/api/v2/search/anime?keyword=快速命中剧'), null, null, null, null, false, { timeoutMs: 150 })
+        ]);
+        const elapsed = Date.now() - startedAt;
+        const bodyA = await parseResponse(resA);
+        const bodyB = await parseResponse(resB);
+
+        assert.equal(qqSearchCalls, 1, 'Singleflight should deduplicate concurrent identical searches');
+        assert.ok(elapsed < 1000, `Per-source timeout should return fast, elapsed=${elapsed}ms`);
+        assert.equal(bodyA.animes.length, 1);
+        assert.equal(bodyB.animes.length, 1);
+        assert.equal(bodyA.animes[0].animeId, 81401);
+
+        // 验证 GET /api/config 能力声明（无论带 token 还是无 token）
+        const configResNoToken = await handleRequest(new Request('http://localhost/api/config'), { TOKEN: 'secret123', LOG_LEVEL: 'error' }, 'node', '127.0.0.1');
+        const configBodyNoToken = await parseResponse(configResNoToken);
+        assert.equal(configResNoToken.status, 200);
+        assert.equal(configBodyNoToken.capabilities?.structuredMatch, true);
+        assert.equal(configBodyNoToken.capabilities?.durationFilter, true);
+        assert.equal(configBodyNoToken.capabilities?.providerIdMatch, true);
+        assert.equal(configBodyNoToken.capabilities?.episodeMeta, true);
+        assert.equal(configBodyNoToken.capabilities?.softPlatformWeighting, true);
+        assert.equal(configBodyNoToken.capabilities?.sourceBreakdown, true);
+      } finally {
+        TencentSource.prototype.search = originalQqSearch;
+        TencentSource.prototype.handleAnimes = originalQqHandle;
+        BilibiliSource.prototype.search = originalBiliSearch;
+      }
     });
   });
 

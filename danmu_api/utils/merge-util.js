@@ -3361,7 +3361,129 @@ export function mergeDanmakuList(listA, listB) {
  * @param {number}               [offsetThreshold=1]    - 最小触发偏移阈值（秒）
  * @returns {Array<Array<Object>>} 对齐后的各源弹幕数组（原地修改并返回）
  */
-export function alignSourceTimelines(results, sourceNames, realIds, minMatchRatio = 0.8, offsetThreshold = 1) {
+/**
+ * 校验副源视频时长与基准时长（targetDuration 或主源时长）是否兼容
+ * 门限：min(90s, max(30s, baseDuration * 8%))，避免片头贴片/删减版硬合并导致时间轴重影
+ * @param {number|null|undefined} sourceDuration - 副源时长（秒）
+ * @param {number|null|undefined} baseDuration - 基准时长（秒）
+ * @returns {{ compatible: boolean, diffSec: number|null, maxDiff: number|null }}
+ */
+export function isDurationCompatible(sourceDuration, baseDuration) {
+    const src = Number(sourceDuration || 0);
+    const base = Number(baseDuration || 0);
+    if (!Number.isFinite(src) || src <= 0 || !Number.isFinite(base) || base <= 0) {
+        return { compatible: true, diffSec: null, maxDiff: null };
+    }
+    const maxDiff = Math.min(90, Math.max(30, base * 0.08));
+    const diffSec = Math.round(Math.abs(src - base));
+    return {
+        compatible: diffSec <= maxDiff,
+        diffSec,
+        maxDiff: Math.round(maxDiff)
+    };
+}
+
+/**
+ * 基于弹幕时间分布（5 秒密度直方图）的跨源互相关偏移估计
+ * 用于无 dandan 文本基准源时，检测不同平台片头/前情提要导致的时间轴偏移
+ * @param {Array<Object>} referenceList - 基准源弹幕列表
+ * @param {Array<Object>} targetList - 待对齐副源弹幕列表
+ * @param {Object} [options] - { binSizeSec=5, maxShiftSec=120, minSamples=80 }
+ * @returns {{ offsetSec: number, confidence: number }}
+ *   offsetSec > 0 表示 target 比 reference 偏晚，需要减去 offsetSec 才能对齐到 reference
+ */
+export function estimateCrossSourceOffset(referenceList, targetList, options = {}) {
+    const binSizeSec = options.binSizeSec || 5;
+    const maxShiftSec = options.maxShiftSec || 120;
+    const minSamples = options.minSamples || 80;
+
+    if (!Array.isArray(referenceList) || !Array.isArray(targetList) ||
+        referenceList.length < minSamples || targetList.length < minSamples) {
+        return { offsetSec: 0, confidence: 0 };
+    }
+
+    const refTimes = referenceList.map(getDanmuTime).filter(t => Number.isFinite(t) && t >= 0);
+    const tgtTimes = targetList.map(getDanmuTime).filter(t => Number.isFinite(t) && t >= 0);
+    if (refTimes.length < minSamples || tgtTimes.length < minSamples) {
+        return { offsetSec: 0, confidence: 0 };
+    }
+
+    const maxTime = Math.max(
+        refTimes.reduce((m, v) => Math.max(m, v), 0),
+        tgtTimes.reduce((m, v) => Math.max(m, v), 0)
+    );
+    const numBins = Math.min(2400, Math.ceil(maxTime / binSizeSec) + 1);
+    if (numBins < 12) return { offsetSec: 0, confidence: 0 };
+
+    const refHist = new Float64Array(numBins);
+    const tgtHist = new Float64Array(numBins);
+
+    for (const t of refTimes) {
+        const b = Math.min(numBins - 1, Math.floor(t / binSizeSec));
+        refHist[b] += 1;
+    }
+    for (const t of tgtTimes) {
+        const b = Math.min(numBins - 1, Math.floor(t / binSizeSec));
+        tgtHist[b] += 1;
+    }
+
+    const maxLag = Math.min(Math.floor(maxShiftSec / binSizeSec), Math.floor(numBins / 3));
+    let bestLag = 0;
+    let bestCorr = -1;
+    let secondBestCorr = -1;
+
+    for (let lag = -maxLag; lag <= maxLag; lag++) {
+        // lag > 0 表示 tgt[i + lag] 对齐 ref[i]，即 target 偏晚 lag * binSizeSec 秒
+        const start = Math.max(0, -lag);
+        const end = Math.min(numBins, numBins - lag);
+        const count = end - start;
+        if (count < 10) continue;
+
+        let sumX = 0, sumY = 0;
+        for (let i = start; i < end; i++) {
+            sumX += refHist[i];
+            sumY += tgtHist[i + lag];
+        }
+        const meanX = sumX / count;
+        const meanY = sumY / count;
+
+        let cov = 0, varX = 0, varY = 0;
+        for (let i = start; i < end; i++) {
+            const dx = refHist[i] - meanX;
+            const dy = tgtHist[i + lag] - meanY;
+            cov += dx * dy;
+            varX += dx * dx;
+            varY += dy * dy;
+        }
+        if (varX <= 0 || varY <= 0) continue;
+        const corr = cov / Math.sqrt(varX * varY);
+
+        if (corr > bestCorr) {
+            if (Math.abs(lag - bestLag) > 2) {
+                secondBestCorr = bestCorr;
+            }
+            bestCorr = corr;
+            bestLag = lag;
+        } else if (Math.abs(lag - bestLag) > 2 && corr > secondBestCorr) {
+            secondBestCorr = corr;
+        }
+    }
+
+    // 要求绝对相关性与峰值区分度同时达标，防止噪声误报
+    const margin = bestCorr - Math.max(0, secondBestCorr);
+    if (bestCorr < 0.45 || margin < 0.08) {
+        return { offsetSec: 0, confidence: 0 };
+    }
+
+    const offsetSec = bestLag * binSizeSec;
+    const confidence = Math.round(Math.min(0.99, bestCorr) * 100) / 100;
+    return { offsetSec, confidence };
+}
+
+export function alignSourceTimelines(results, sourceNames, realIds, minMatchRatio = 0.8, offsetThreshold = 1, appliedOffsetsOut = null) {
+    if (Array.isArray(appliedOffsetsOut)) {
+        for (let i = 0; i < results.length; i++) appliedOffsetsOut[i] = 0;
+    }
     const dandanIndex = sourceNames.indexOf('dandan');
     if (dandanIndex === -1 || !results[dandanIndex]?.length) {
         log("info", "[merge][aligntimeline] 无 dandan 源或无数据，跳过时间轴对齐");
@@ -3422,6 +3544,9 @@ export function alignSourceTimelines(results, sourceNames, realIds, minMatchRati
         }
 
         log("info", `[merge][aligntimeline] ${sourceName}:${realIds[idx]} 应用偏移 ${bestOffset}s (获 ${maxCount} 票)`);
+        if (Array.isArray(appliedOffsetsOut)) {
+            appliedOffsetsOut[idx] = -bestOffset;
+        }
 
         // 将偏移量应用到该源所有弹幕（支持三种时间戳格式的原地修改）
         parsedCache.forEach(({ danmu, time }) => {

@@ -6,6 +6,7 @@ import { convertToAsciiSum } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, filterBySeasonKeepingMixedTypes } from "../utils/common-util.js";
+import { classifyEpisodeType, detectShortOutlierEpisodes, extractCanonicalEpisodeNumber, parseDurationToSeconds } from "../utils/episode-meta-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 
 // =====================
@@ -388,7 +389,9 @@ export default class TencentSource extends BaseSource {
                       allEpisodes.push({
                         vid: item.item_params.vid,
                         title: item.item_params.title,
-                        unionTitle: item.item_params.union_title || item.item_params.title
+                        unionTitle: item.item_params.union_title || item.item_params.title,
+                        duration: parseDurationToSeconds(item.item_params.duration || item.item_params.time_length),
+                        isTrailer: item.item_params.is_trailer === "1"
                       });
                     }
                   }
@@ -448,7 +451,9 @@ export default class TencentSource extends BaseSource {
                               vid: item.item_params.vid,
                               title: item.item_params.title,
                               unionTitle: item.item_params.union_title || item.item_params.title,
-                              order: parseInt(item.item_params.episode_on_chapter, 10) || 0
+                              order: parseInt(item.item_params.episode_on_chapter, 10) || 0,
+                              duration: parseDurationToSeconds(item.item_params.duration || item.item_params.time_length),
+                              isTrailer: item.item_params.is_trailer === "1"
                             });
                           }
                         }
@@ -467,7 +472,9 @@ export default class TencentSource extends BaseSource {
                 allEpisodes.push({
                   vid: ep.vid,
                   title: ep.title,
-                  unionTitle: ep.unionTitle
+                  unionTitle: ep.unionTitle,
+                  duration: ep.duration ?? null,
+                  isTrailer: Boolean(ep.isTrailer)
                 });
               }
             } catch (error) {
@@ -524,7 +531,9 @@ export default class TencentSource extends BaseSource {
                       allEpisodes.push({
                         vid: item.item_params.vid,
                         title: item.item_params.title,
-                        unionTitle: item.item_params.union_title || item.item_params.title
+                        unionTitle: item.item_params.union_title || item.item_params.title,
+                        duration: parseDurationToSeconds(item.item_params.duration || item.item_params.time_length),
+                        isTrailer: item.item_params.is_trailer === "1"
                       });
                     }
                   }
@@ -592,14 +601,22 @@ export default class TencentSource extends BaseSource {
           for (let i = 0; i < eps.length; i++) {
             const ep = eps[i];
             const epTitle = ep.unionTitle || ep.title || `第${i + 1}集`;
+            const fullTitle = `【qq】 ${epTitle}`;
+            const episodeType = classifyEpisodeType(fullTitle, { isTrailer: ep.isTrailer });
+            const parsedEpisodeNumber = extractCanonicalEpisodeNumber(fullTitle, episodeType);
             // 构建完整URL: https://v.qq.com/x/cover/{cid}/{vid}.html
             const fullUrl = `https://v.qq.com/x/cover/${anime.mediaId}/${ep.vid}.html`;
             links.push({
               "name": (i + 1).toString(),
               "url": fullUrl,
-              "title": `【qq】 ${epTitle}`
+              "title": fullTitle,
+              "platform": "qq",
+              "duration": ep.duration ?? null,
+              "episodeType": episodeType,
+              "parsedEpisodeNumber": parsedEpisodeNumber
             });
           }
+          detectShortOutlierEpisodes(links);
 
           if (links.length > 0) {
             // 从第一集标题中提取版本信息

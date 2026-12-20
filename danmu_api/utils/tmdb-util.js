@@ -829,11 +829,184 @@ export async function getTmdbSeasonBoundaries(title, searchFn = searchBangumiDat
 // =====================
 
 const TMDB_SERIES_META_CACHE = new Map();
+const TMDB_PROVIDER_META_CACHE = new Map();
 const TMDB_SERIES_META_TTL_MS = 30 * 60 * 1000;
 const TMDB_SERIES_META_MAX_SIZE = 200;
 
 export function clearTmdbSeriesMetaCache() {
   TMDB_SERIES_META_CACHE.clear();
+  TMDB_PROVIDER_META_CACHE.clear();
+}
+
+/**
+ * 从 TMDB 详情（含 alternative_titles）提取结构化元信息与中文/原名/地区别名
+ * @param {Object} detail - TMDB tv/{id} 或 movie/{id} 详情响应
+ * @param {'tv'|'movie'} mediaType
+ * @returns {Object}
+ */
+function buildTmdbMetaFromDetail(detail, mediaType) {
+  const isTv = mediaType === 'tv';
+  const name = String((isTv ? detail.name : detail.title) || '').trim();
+  const originalName = String((isTv ? detail.original_name : detail.original_title) || '').trim();
+  const genreIds = Array.isArray(detail.genres) ? detail.genres.map(g => g.id) : [];
+  const isAnimation = genreIds.includes(16);
+
+  const dateStr = String((isTv ? detail.first_air_date : detail.release_date) || '');
+  const yearMatch = dateStr.match(/^(\d{4})/);
+  const firstAirYear = yearMatch ? parseInt(yearMatch[1], 10) : null;
+
+  const aliasSet = new Set();
+  if (name) aliasSet.add(name);
+  if (originalName) aliasSet.add(originalName);
+
+  // 按地区优先级（CN > HK > TW > SG > US > JP > 其他）收集 alternative_titles
+  const rawAlts = detail.alternative_titles?.results || detail.alternative_titles?.titles || [];
+  const regionPriority = { CN: 1, HK: 2, TW: 3, SG: 4, JP: 5, US: 6, GB: 7 };
+  const sortedAlts = [...rawAlts].sort((a, b) => {
+    const pa = regionPriority[a.iso_3166_1] || 99;
+    const pb = regionPriority[b.iso_3166_1] || 99;
+    return pa - pb;
+  });
+  for (const alt of sortedAlts) {
+    const t = String(alt?.title || alt?.name || '').trim();
+    if (t) aliasSet.add(t);
+  }
+
+  let seasons = [];
+  if (isTv && Array.isArray(detail.seasons)) {
+    const sortedSeasons = detail.seasons
+      .filter(s => Number(s.season_number) > 0 && Number(s.episode_count) > 0)
+      .sort((a, b) => Number(a.season_number) - Number(b.season_number));
+    let cumulative = 1;
+    seasons = sortedSeasons.map(s => {
+      const airMatch = String(s.air_date || '').match(/^(\d{4})/);
+      const epCount = Number(s.episode_count) || 0;
+      const entry = {
+        seasonNumber: Number(s.season_number),
+        name: String(s.name || '').trim(),
+        airYear: airMatch ? parseInt(airMatch[1], 10) : null,
+        episodeCount: epCount,
+        cumulativeStartEpisode: cumulative
+      };
+      cumulative += epCount;
+      return entry;
+    });
+  }
+
+  return {
+    tmdbId: detail.id,
+    mediaType,
+    name,
+    originalName,
+    aliases: [...aliasSet],
+    isAnimation,
+    firstAirYear,
+    seasons
+  };
+}
+
+/**
+ * 通过外部 providerIds（tmdb / imdb / tvdb）直接获取 TMDB 权威元数据（含别名、是否动画与各季详情）
+ * 带 30 分钟内存缓存与 2.5s 超时保护，不阻塞主链路
+ * @param {Object} providerIds - { tmdb, imdb, tvdb }
+ * @param {string|null} [mediaTypeHint=null] - 'movie' | 'episode' | 'series' | 'anime' | null
+ * @returns {Promise<Object|null>}
+ */
+export async function getTmdbMetaByProviderIds(providerIds, mediaTypeHint = null) {
+  if (!globals.tmdbApiKey || !globals.matchUseTmdbMeta || !providerIds || typeof providerIds !== 'object') {
+    return null;
+  }
+
+  const tmdbRaw = providerIds.tmdb ? String(providerIds.tmdb).trim() : '';
+  const imdbRaw = providerIds.imdb ? String(providerIds.imdb).trim() : '';
+  const tvdbRaw = providerIds.tvdb ? String(providerIds.tvdb).trim() : '';
+  if (!tmdbRaw && !imdbRaw && !tvdbRaw) return null;
+
+  const isMovieHint = mediaTypeHint === 'movie';
+  const cacheKey = `${tmdbRaw}|${imdbRaw}|${tvdbRaw}|${isMovieHint ? 'movie' : 'tv'}`;
+  const cached = TMDB_PROVIDER_META_CACHE.get(cacheKey);
+  if (cached && (Date.now() - cached.timestamp) < TMDB_SERIES_META_TTL_MS) {
+    return cached.data;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2500);
+
+  try {
+    let resolvedType = isMovieHint ? 'movie' : 'tv';
+    let resolvedId = tmdbRaw.replace(/^(?:tv|movie)\//i, '');
+    if (/^movie\//i.test(tmdbRaw)) resolvedType = 'movie';
+    else if (/^tv\//i.test(tmdbRaw)) resolvedType = 'tv';
+
+    // 若未提供 tmdbId，尝试通过 imdb / tvdb 反查 TMDB ID
+    if (!resolvedId && (imdbRaw || tvdbRaw)) {
+      const extSource = imdbRaw ? 'imdb_id' : 'tvdb_id';
+      const extVal = imdbRaw || tvdbRaw;
+      const findResp = await tmdbApiGet(
+        `find/${encodeURIComponent(extVal)}?api_key=${globals.tmdbApiKey}&external_source=${extSource}&language=zh-CN`,
+        { signal: controller.signal }
+      );
+      const findData = typeof findResp?.data === 'string' ? JSON.parse(findResp.data) : findResp?.data;
+      if (findData) {
+        const tvHit = Array.isArray(findData.tv_results) && findData.tv_results[0];
+        const movieHit = Array.isArray(findData.movie_results) && findData.movie_results[0];
+        if (isMovieHint && movieHit) {
+          resolvedType = 'movie';
+          resolvedId = String(movieHit.id);
+        } else if (!isMovieHint && tvHit) {
+          resolvedType = 'tv';
+          resolvedId = String(tvHit.id);
+        } else if (tvHit) {
+          resolvedType = 'tv';
+          resolvedId = String(tvHit.id);
+        } else if (movieHit) {
+          resolvedType = 'movie';
+          resolvedId = String(movieHit.id);
+        }
+      }
+    }
+
+    if (!resolvedId) {
+      TMDB_PROVIDER_META_CACHE.set(cacheKey, { data: null, timestamp: Date.now() });
+      return null;
+    }
+
+    // 一次请求带出详情 + alternative_titles + external_ids
+    const fetchDetail = async (type) => {
+      const resp = await tmdbApiGet(
+        `${type}/${encodeURIComponent(resolvedId)}?api_key=${globals.tmdbApiKey}&language=zh-CN&append_to_response=alternative_titles,external_ids`,
+        { signal: controller.signal }
+      );
+      if (!resp?.data) return null;
+      return typeof resp.data === 'string' ? JSON.parse(resp.data) : resp.data;
+    };
+
+    let detail = await fetchDetail(resolvedType);
+    // 若客户端未明确指定 movie 且 tv 查无结果，回退尝试 movie
+    if (!detail && !mediaTypeHint) {
+      const fallbackType = resolvedType === 'tv' ? 'movie' : 'tv';
+      detail = await fetchDetail(fallbackType);
+      if (detail) resolvedType = fallbackType;
+    }
+
+    if (!detail) {
+      TMDB_PROVIDER_META_CACHE.set(cacheKey, { data: null, timestamp: Date.now() });
+      return null;
+    }
+
+    const meta = buildTmdbMetaFromDetail(detail, resolvedType);
+    if (TMDB_PROVIDER_META_CACHE.size >= TMDB_SERIES_META_MAX_SIZE) {
+      const oldestKey = TMDB_PROVIDER_META_CACHE.keys().next().value;
+      TMDB_PROVIDER_META_CACHE.delete(oldestKey);
+    }
+    TMDB_PROVIDER_META_CACHE.set(cacheKey, { data: meta, timestamp: Date.now() });
+    return meta;
+  } catch (error) {
+    log('warn', `[system] [tmdb] 按 providerIds 获取元数据失败，降级继续匹配: ${error.message}`);
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 /**

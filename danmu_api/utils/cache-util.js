@@ -387,6 +387,22 @@ export function isCommentCacheValid(videoUrl) {
     return true;
 }
 
+// 仅检查内存弹幕缓存中的弹幕条数（无副作用、不触发网络请求，未命中返回 null）
+export function getCachedCommentCount(videoUrl) {
+    if (!videoUrl || !globals.commentCache.has(videoUrl)) {
+        return null;
+    }
+    const cached = globals.commentCache.get(videoUrl);
+    if (!cached || !Array.isArray(cached.comments)) {
+        return null;
+    }
+    const cacheAgeMinutes = (Date.now() - cached.timestamp) / (1000 * 60);
+    if (cacheAgeMinutes > globals.commentCacheMinutes) {
+        return null;
+    }
+    return cached.comments.length;
+}
+
 // 获取弹幕缓存
 export function getCommentCache(videoUrl) {
     if (isCommentCacheValid(videoUrl)) {
@@ -416,24 +432,77 @@ export function setCommentCache(videoUrl, comments) {
     log("info", `[cache] Cached comments for "${videoUrl}" (${comments.length} comments)`);
 }
 
-// 添加元素到 episodeIds：检查 url 是否存在，若不存在则以自增 id 添加
-export function addEpisode(url, title) {
+// 添加元素到 episodeIds：检查 url 是否存在，若不存在则以自增 id 添加，同时保留/补齐可选元数据
+export function addEpisode(url, title, meta = {}) {
+    const normalizeMeta = (sourceMeta = {}) => {
+        const out = {};
+        if (Number.isFinite(sourceMeta.duration) && sourceMeta.duration > 0) {
+            out.duration = Math.round(sourceMeta.duration);
+        }
+        if (typeof sourceMeta.episodeType === 'string' && sourceMeta.episodeType) {
+            out.episodeType = sourceMeta.episodeType;
+        }
+        if (typeof sourceMeta.platform === 'string' && sourceMeta.platform) {
+            out.platform = sourceMeta.platform;
+        }
+        if (Number.isFinite(sourceMeta.parsedEpisodeNumber) && sourceMeta.parsedEpisodeNumber > 0) {
+            out.parsedEpisodeNumber = sourceMeta.parsedEpisodeNumber;
+        }
+        return out;
+    };
+
+    const extraMeta = normalizeMeta(meta);
+
     // 检查是否已存在相同的 url 和 title
     const existingEpisode = globals.episodeIds.find(episode => episode.url === url && episode.title === title);
     if (existingEpisode) {
+        // 就地补齐此前缺失的可选元数据，避免重复分配新 ID
+        if (extraMeta.duration !== undefined && existingEpisode.duration == null) existingEpisode.duration = extraMeta.duration;
+        if (extraMeta.episodeType !== undefined && existingEpisode.episodeType == null) existingEpisode.episodeType = extraMeta.episodeType;
+        if (extraMeta.platform !== undefined && existingEpisode.platform == null) existingEpisode.platform = extraMeta.platform;
+        if (extraMeta.parsedEpisodeNumber !== undefined && existingEpisode.parsedEpisodeNumber == null) existingEpisode.parsedEpisodeNumber = extraMeta.parsedEpisodeNumber;
         log("info", `[cache] Episode with URL ${url} and title ${title} already exists in episodeIds, returning existing episode.`);
         return existingEpisode; // 返回已存在的 episode
     }
 
     // 自增 episodeNum 并使用作为 id
     globals.episodeNum++;
-    const newEpisode = { id: globals.episodeNum, url: url, title: title };
+    const newEpisode = { id: globals.episodeNum, url: url, title: title, ...extraMeta };
 
     // 添加新对象
     globals.episodeIds.push(newEpisode);
 
     log("info", `[cache] Added to episodeIds: ${JSON.stringify(newEpisode)}`);
     return newEpisode; // 返回新添加的对象
+}
+
+// 根据 ID 快速获取单集缓存元数据（含 duration / episodeType / platform / parsedEpisodeNumber）
+export function getEpisodeMetaById(id, detailStore = null) {
+    const numId = Number(id);
+    if (!Number.isFinite(numId)) return null;
+    const episode = globals.episodeIds.find(ep => ep.id === numId);
+    if (episode) {
+        return {
+            url: episode.url || '',
+            title: episode.title || '',
+            duration: episode.duration ?? null,
+            episodeType: episode.episodeType ?? null,
+            platform: episode.platform ?? null,
+            parsedEpisodeNumber: episode.parsedEpisodeNumber ?? null
+        };
+    }
+    const resolved = resolveEpisodeContextById(numId, detailStore);
+    if (resolved?.link) {
+        return {
+            url: resolved.link.url || '',
+            title: resolved.link.title || '',
+            duration: resolved.link.duration ?? null,
+            episodeType: resolved.link.episodeType ?? null,
+            platform: resolved.link.platform ?? null,
+            parsedEpisodeNumber: resolved.link.parsedEpisodeNumber ?? null
+        };
+    }
+    return null;
 }
 
 // 删除指定 URL 的对象从 episodeIds
@@ -525,11 +594,16 @@ export function addAnime(anime, detailStore = null) {
             return false;
         }
 
-        // 遍历 links，调用 addEpisode，并收集返回的对象
+        // 遍历 links，调用 addEpisode，并收集返回的对象（保留单集元数据）
         const newLinks = [];
         anime.links.forEach(link => {
             if (link.url) {
-                const episode = addEpisode(link.url, link.title);
+                const episode = addEpisode(link.url, link.title, {
+                    duration: link.duration,
+                    episodeType: link.episodeType,
+                    platform: link.platform,
+                    parsedEpisodeNumber: link.parsedEpisodeNumber
+                });
                 if (episode) {
                     newLinks.push(episode); // 仅添加成功添加的 episode
                 }

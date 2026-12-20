@@ -235,17 +235,65 @@ export function parseFileName(fileName) {
   }
 }
 
-// 将用户输入的平台名称映射为标准平台名称
-function normalizePlatformName(inputPlatform) {
+// 规范平台名别名 -> 内部平台标识映射（双向兼容外部规范名与内部标签）
+const PLATFORM_INPUT_ALIAS_MAP = {
+  bilibili: 'bilibili1',
+  bilibili1: 'bilibili1',
+  bili: 'bilibili1',
+  qq: 'qq',
+  tencent: 'qq',
+  tx: 'qq',
+  iqiyi: 'qiyi',
+  qiyi: 'qiyi',
+  youku: 'youku',
+  mgtv: 'imgo',
+  imgo: 'imgo',
+  mango: 'imgo',
+  bahamut: 'bahamut',
+  baha: 'bahamut',
+  gamer: 'bahamut',
+  migu: 'migu',
+  sohu: 'sohu',
+  leshi: 'leshi',
+  xigua: 'xigua',
+  renren: 'renren',
+  hanjutv: 'hanjutv',
+  maiduidui: 'maiduidui',
+  aiyifan: 'aiyifan',
+  hongguo: 'hongguo',
+  dandan: 'dandan',
+  animeko: 'animeko',
+  custom: 'custom'
+};
+
+// 将用户输入的平台名称映射为标准内部平台名称（兼容外部规范名如 bilibili/iqiyi/tencent/mgtv 及 & 合并平台）
+export function normalizePlatformName(inputPlatform) {
   if (!inputPlatform || typeof inputPlatform !== 'string') {
     return '';
   }
 
-  const input = inputPlatform.trim();
+  const raw = inputPlatform.trim();
+  if (!raw) return '';
 
-  // 直接返回输入的平台名称（如果有效）
-  if (globals.allowedPlatforms.includes(input)) {
-    return input;
+  // 支持以 & 或 ＆ 连接的多平台组合
+  if (/[&＆]/.test(raw)) {
+    const mappedParts = raw
+      .split(/[&＆]/)
+      .map(part => {
+        const key = part.trim().toLowerCase();
+        return PLATFORM_INPUT_ALIAS_MAP[key] || key;
+      })
+      .filter(part => globals.allowedPlatforms.includes(part));
+    const uniqueParts = [...new Set(mappedParts)];
+    return uniqueParts.length > 0 ? uniqueParts.join('&') : '';
+  }
+
+  const lower = raw.toLowerCase();
+  const mapped = PLATFORM_INPUT_ALIAS_MAP[lower] || lower;
+
+  // 校验是否在允许平台列表中
+  if (globals.allowedPlatforms.includes(mapped)) {
+    return mapped;
   }
 
   // 如果输入的平台名称无效，返回空字符串
@@ -254,22 +302,20 @@ function normalizePlatformName(inputPlatform) {
 
 // 根据指定平台创建动态平台顺序
 export function createDynamicPlatformOrder(preferredPlatform) {
-  if (!preferredPlatform) {
+  const normalizedPreferred = normalizePlatformName(preferredPlatform);
+  if (!normalizedPreferred) {
+    if (preferredPlatform) {
+      log("warn", `[system] [common] Invalid platform: ${preferredPlatform}, using default order`);
+    }
     return [...globals.platformOrderArr]; // 返回默认顺序的副本
   }
 
-  // 验证平台是否有效
-  if (!globals.allowedPlatforms.includes(preferredPlatform)) {
-    log("warn", `[system] [common] Invalid platform: ${preferredPlatform}, using default order`);
-    return [...globals.platformOrderArr];
-  }
-
   // 创建新的平台顺序，将指定平台放在最前面
-  const dynamicOrder = [preferredPlatform];
+  const dynamicOrder = [normalizedPreferred];
 
   // 添加其他平台（排除已指定的平台）
   for (const platform of globals.platformOrderArr) {
-    if (platform !== preferredPlatform && platform !== null) {
+    if (platform !== normalizedPreferred && platform !== null) {
       dynamicOrder.push(platform);
     }
   }
@@ -278,6 +324,23 @@ export function createDynamicPlatformOrder(preferredPlatform) {
   dynamicOrder.push(null);
 
   return dynamicOrder;
+}
+
+/**
+ * 统一清洗搜索关键词：全角字母数字标点转半角、去除零宽字符与多余空白
+ * @param {string} str - 原始搜索词
+ * @returns {string}
+ */
+export function normalizeSearchKeyword(str) {
+  if (!str || typeof str !== 'string') return '';
+  let normalized = str.replace(/[\u200B-\u200F\uFEFF]/g, '');
+  // 全角 ASCII（0xFF01~0xFF5E）转半角，全角空格（0x3000）转普通空格
+  normalized = normalized
+    .replace(/\u3000/g, ' ')
+    .replace(/[\uFF01-\uFF5E]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .replace(/\s+/g, ' ')
+    .trim();
+  return normalized;
 }
 
 /**

@@ -7,7 +7,8 @@ export class Anime {
   constructor({ animeId = 111, bangumiId = "", animeTitle = "", type = "",
                 typeDescription = "", imageUrl = "", startDate = "", episodeCount = 1,
                 rating = 0, isFavorited = true, source = "", links = [],
-                mergedChildren = [], isHiddenChild = false } = {}) {
+                mergedChildren = [], isHiddenChild = false,
+                aliases = [], year = null, seasonNumber = null, totalEpisodes = null, platforms = [] } = {}) {
     // ---- 类型检查 ----
     validateType(animeId, "number");
     validateType(bangumiId, "string");
@@ -27,9 +28,17 @@ export class Anime {
     // 将 links 转换为 Link 实例数组
     this.links = links.map(linkData => Link.fromJson(linkData));
 
+    const safeAliases = Array.isArray(aliases) ? aliases.filter(a => typeof a === "string" && a.trim()) : [];
+    const safePlatforms = Array.isArray(platforms) ? platforms.filter(p => typeof p === "string" && p.trim()) : [];
+
     // 直接解构并赋值给 this
     Object.assign(this, { animeId, bangumiId, animeTitle, type, typeDescription, imageUrl, startDate,
-      episodeCount, rating, isFavorited, source, mergedChildren, isHiddenChild  });
+      episodeCount, rating, isFavorited, source, mergedChildren, isHiddenChild });
+    if (safeAliases.length > 0) this.aliases = safeAliases;
+    if (year !== null && year !== undefined) this.year = year;
+    if (seasonNumber !== null && seasonNumber !== undefined) this.seasonNumber = seasonNumber;
+    if (totalEpisodes !== null && totalEpisodes !== undefined) this.totalEpisodes = totalEpisodes;
+    if (safePlatforms.length > 0) this.platforms = safePlatforms;
   }
 
   // ---- 静态方法：从 JSON 创建 Anime 对象 ----
@@ -53,7 +62,8 @@ export class Anime {
 
 // 定义 Link 模型
 class Link {
-  constructor({ name = "", url = "", title = "", id = 10001 } = {}) {
+  constructor({ name = "", url = "", title = "", id = 10001,
+                duration = null, episodeType = null, platform = null, parsedEpisodeNumber = null } = {}) {
     validateType(name, "string");
     validateType(url, "string");
     validateType(title, "string");
@@ -61,6 +71,10 @@ class Link {
 
     // 直接解构并赋值给 this
     Object.assign(this, { name, url, title, id });
+    if (duration !== null && duration !== undefined) this.duration = duration;
+    if (episodeType !== null && episodeType !== undefined) this.episodeType = episodeType;
+    if (platform !== null && platform !== undefined) this.platform = platform;
+    if (parsedEpisodeNumber !== null && parsedEpisodeNumber !== undefined) this.parsedEpisodeNumber = parsedEpisodeNumber;
   }
 
   // ---- 静态方法：从 JSON 创建 Link 对象 ----
@@ -82,7 +96,9 @@ class Link {
 // =====================
 export class AnimeMatch {
   constructor({ episodeId = 10001, animeId = 111, animeTitle = "", episodeTitle = "",
-                type = "", typeDescription = "", shift = 1, imageUrl = "", url = "" } = {}) {
+                type = "", typeDescription = "", shift = 1, imageUrl = "", url = "",
+                platform = undefined, episodeNumber = undefined, episodeType = undefined,
+                videoDuration = undefined, commentCount = undefined, confidence = undefined } = {}) {
     // ---- 类型检查 ----
     validateType(episodeId, "number");
     validateType(animeId, "number");
@@ -96,6 +112,12 @@ export class AnimeMatch {
 
     // 直接解构并赋值给 this
     Object.assign(this, { episodeId, animeId, animeTitle, episodeTitle, type, typeDescription, shift, imageUrl, url });
+    if (platform !== undefined) this.platform = platform;
+    if (episodeNumber !== undefined) this.episodeNumber = episodeNumber;
+    if (episodeType !== undefined) this.episodeType = episodeType;
+    if (videoDuration !== undefined) this.videoDuration = videoDuration;
+    if (commentCount !== undefined) this.commentCount = commentCount;
+    if (confidence !== undefined) this.confidence = confidence;
   }
 
   // ---- 静态方法：从 JSON 创建 User 对象 ----
@@ -200,7 +222,8 @@ export class Season {
 // =====================
 export class BangumiEpisode {
   constructor({ seasonId = "", episodeId = 10001, episodeTitle = "", episodeNumber = "",
-                airDate = "", url = "" } = {}) {
+                airDate = "", url = "", parsedEpisodeNumber = undefined, episodeType = undefined,
+                platform = undefined, videoDuration = undefined, commentCount = undefined } = {}) {
     validateType(seasonId, "string");
     validateType(episodeId, "number");
     validateType(episodeTitle, "string");
@@ -210,6 +233,11 @@ export class BangumiEpisode {
 
     // 直接解构并赋值给 this
     Object.assign(this, { seasonId, episodeId, episodeTitle, episodeNumber, airDate, url });
+    if (parsedEpisodeNumber !== undefined) this.parsedEpisodeNumber = parsedEpisodeNumber;
+    if (episodeType !== undefined) this.episodeType = episodeType;
+    if (platform !== undefined) this.platform = platform;
+    if (videoDuration !== undefined) this.videoDuration = videoDuration;
+    if (commentCount !== undefined) this.commentCount = commentCount;
   }
 
   // ---- 静态方法：从 JSON 创建 BangumiEpisode 对象 ----

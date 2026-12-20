@@ -6,6 +6,7 @@ import { parseDanmakuBase64, md5, convertToAsciiSum, decodeHtmlEntities } from "
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { titleMatches, getExplicitSeasonNumber, filterBySeasonKeepingMixedTypes, extractEpisodeNumberFromTitle } from "../utils/common-util.js";
+import { classifyEpisodeType, detectShortOutlierEpisodes, extractCanonicalEpisodeNumber, parseDurationToSeconds } from "../utils/episode-meta-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 import { simplized } from "../utils/zh-util.js";
 import { getTmdbJaOriginalTitle, smartTitleReplace } from "../utils/tmdb-util.js";
@@ -505,7 +506,9 @@ export default class BilibiliSource extends BaseSource {
             vid: `${ep.aid},${ep.cid}`,
             id: ep.id,
             title: displayTitle.trim(),
-            link: `https://www.bilibili.com/bangumi/play/ep${ep.id}`
+            link: `https://www.bilibili.com/bangumi/play/ep${ep.id}`,
+            duration: parseDurationToSeconds(ep.duration),
+            badge: ep.badge || ''
         };
     });
 
@@ -549,7 +552,8 @@ export default class BilibiliSource extends BaseSource {
         vid: `${data.data.aid},${page.cid}`,
         id: page.cid,
         title: (page.part || `P${page.page}`).trim(),
-        link: `https://www.bilibili.com/video/${bvid}?p=${page.page}`
+        link: `https://www.bilibili.com/video/${bvid}?p=${page.page}`,
+        duration: parseDurationToSeconds(page.duration)
       }));
 
       log("info", `[bilibili] 获取到 ${episodes.length} 个视频分集`);
@@ -672,13 +676,22 @@ export default class BilibiliSource extends BaseSource {
                // 传递区域标记，供后续提取视频信息使用
                if (anime.isOversea) linkUrl += "&area=hkmt";
 
+               const fullTitle = `【bilibili1】 ${displayTitle.trim()}`;
+               const episodeType = classifyEpisodeType(fullTitle, { badge: ep.badge || ep.badges?.[0]?.text || '' });
+               const parsedEpisodeNumber = extractCanonicalEpisodeNumber(fullTitle, episodeType);
+
                return {
                  name: realVal,
                  url: linkUrl,
-                 title: `【bilibili1】 ${displayTitle.trim()}`,
+                 title: fullTitle,
+                 platform: 'bilibili',
+                 duration: parseDurationToSeconds(ep.duration),
+                 episodeType,
+                 parsedEpisodeNumber,
                  _id: parseInt(epId, 10) || 0
                };
              });
+             detectShortOutlierEpisodes(links);
 
              // 优先从 index_title 提取集号排序，任一无法提取则退回到 ep_id 排序
              const sortKeys = links.map(l => extractEpisodeNumberFromTitle(l.name));
@@ -702,13 +715,21 @@ export default class BilibiliSource extends BaseSource {
                 let linkUrl = ep.link + `?season_id=${anime.mediaId.substring(2)}`;
                 // 传递区域标记
                 if (anime.isOversea) linkUrl += "&area=hkmt";
+                const fullTitle = `【bilibili1】 ${ep.title}`;
+                const episodeType = classifyEpisodeType(fullTitle, { badge: ep.badge || '' });
+                const parsedEpisodeNumber = extractCanonicalEpisodeNumber(fullTitle, episodeType);
                 return {
                     name: `${index + 1}`,
                     url: linkUrl,
-                    title: `【bilibili1】 ${ep.title}`,
+                    title: fullTitle,
+                    platform: 'bilibili',
+                    duration: ep.duration ?? null,
+                    episodeType,
+                    parsedEpisodeNumber,
                     _id: parseInt(ep.id, 10) || 0
                 };
              });
+             detectShortOutlierEpisodes(links);
 
              // 依据底层数据主键 ep_id 进行时间序列升序排列
              links.sort((a, b) => a._id - b._id);

@@ -3,6 +3,7 @@ import { globals } from '../configs/globals.js';
 import { log } from "../utils/log-util.js";
 import { httpGet} from "../utils/http-util.js";
 import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
+import { classifyEpisodeType, detectShortOutlierEpisodes, extractCanonicalEpisodeNumber, parseDurationToSeconds } from "../utils/episode-meta-util.js";
 import { time_to_second, generateValidStartDate } from "../utils/time-util.js";
 import { rgbToInt } from "../utils/danmu-util.js";
 import { md5, convertToAsciiSum } from "../utils/codec-util.js";
@@ -463,10 +464,15 @@ export default class MangoSource extends BaseSource {
             const fullUrl = `https://www.mgtv.com/b/${anime.mediaId}/${movieEpisode.video_id}.html`;
             const episodeTitle = movieEpisode.t3 || movieEpisode.t1 || "正片";
 
+            const fullTitle = `【imgo】 ${episodeTitle}`;
             const links = [{
               "name": "1",
               "url": fullUrl,
-              "title": `【imgo】 ${episodeTitle}`
+              "title": fullTitle,
+              "platform": "mgtv",
+              "duration": parseDurationToSeconds(movieEpisode.time),
+              "episodeType": "main",
+              "parsedEpisodeNumber": 1
             }];
 
             const numericAnimeId = convertToAsciiSum(anime.mediaId);
@@ -499,13 +505,21 @@ export default class MangoSource extends BaseSource {
           const ep = eps[i];
           const fullUrl = `https://www.mgtv.com/b/${anime.mediaId}/${ep.video_id}.html`;
           const episodeTitle = `${ep.t2 || ''} ${ep.t1 || ''}`.trim();
+          const fullTitle = `【imgo】 ${episodeTitle}`;
+          const episodeType = classifyEpisodeType(fullTitle, { isTrailer: ep.isnew === "2" });
+          const parsedEpisodeNumber = extractCanonicalEpisodeNumber(fullTitle, episodeType);
 
           links.push({
             "name": String(i + 1),
             "url": fullUrl,
-            "title": `【imgo】 ${episodeTitle}`
+            "title": fullTitle,
+            "platform": "mgtv",
+            "duration": parseDurationToSeconds(ep.time),
+            "episodeType": episodeType,
+            "parsedEpisodeNumber": parsedEpisodeNumber
           });
         }
+        detectShortOutlierEpisodes(links);
 
           if (links.length > 0) {
             const numericAnimeId = convertToAsciiSum(anime.mediaId);

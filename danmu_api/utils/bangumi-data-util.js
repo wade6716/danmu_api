@@ -18,6 +18,7 @@ let downloadLockTime = 0;
 let memoryFootprintMB = '0.00';
 let hasLoggedCacheWarning = false;
 let charInvertedIndex = new Map();
+let siteIdIndex = new Map();
 
 // 当前生效的数据源标识 ('custom' | 'official')
 let activeDataSource = 'custom';
@@ -62,26 +63,57 @@ const COLON_SPLIT_REGEX = /[:：]/;
  */
 function buildInvertedIndex(items) {
     const newCharIndex = new Map();
+    const newSiteIdIndex = new Map();
     const len = items.length;
 
+    const addSiteIndex = (key, idx) => {
+        if (!key) return;
+        let arr = newSiteIdIndex.get(key);
+        if (!arr) {
+            arr = [];
+            newSiteIdIndex.set(key, arr);
+        }
+        if (!arr.includes(idx)) arr.push(idx);
+    };
+
     for (let i = 0; i < len; i++) {
-        const flatText = items[i]._flatText;
-        if (!flatText) continue;
+        const item = items[i];
+        const flatText = item._flatText;
+        if (flatText) {
+            const uniqueChars = new Set(flatText);
+            for (const char of uniqueChars) {
+                if (char.trim() === '') continue;
 
-        const uniqueChars = new Set(flatText);
-        for (const char of uniqueChars) {
-            if (char.trim() === '') continue; 
-
-            let idArray = newCharIndex.get(char);
-            if (!idArray) {
-                idArray = []; 
-                newCharIndex.set(char, idArray);
+                let idArray = newCharIndex.get(char);
+                if (!idArray) {
+                    idArray = [];
+                    newCharIndex.set(char, idArray);
+                }
+                idArray.push(i);
             }
-            idArray.push(i);
+        }
+
+        // 建立外部站点 ID 倒排索引（支持按 tmdb / bangumi / anidb 零延迟反查）
+        if (Array.isArray(item.sites)) {
+            for (const s of item.sites) {
+                if (!s?.site || !s?.id) continue;
+                const siteKey = String(s.site).toLowerCase();
+                const rawId = String(s.id).trim();
+                addSiteIndex(`${siteKey}:${rawId}`, i);
+                if (siteKey === 'tmdb') {
+                    // 兼容 "tv/114472/season/2/episode/25" -> "tmdb:tv/114472" 和 "tmdb:114472"
+                    const tmdbMatch = rawId.match(/^(tv|movie)\/(\d+)/i);
+                    if (tmdbMatch) {
+                        addSiteIndex(`tmdb:${tmdbMatch[1].toLowerCase()}/${tmdbMatch[2]}`, i);
+                        addSiteIndex(`tmdb:${tmdbMatch[2]}`, i);
+                    }
+                }
+            }
         }
     }
 
     charInvertedIndex = newCharIndex;
+    siteIdIndex = newSiteIdIndex;
 }
 
 /**
@@ -748,6 +780,92 @@ export async function searchBangumiData(keyword, siteKeys) {
 }
 
 /**
+ * 通过外部站点 ID（tmdb / bangumi）零延迟反查 Bangumi Data 中的标题、全部别名与 TMDB 季边界
+ * @param {Object} providerIds - { tmdb, bangumi, ... }
+ * @param {string|null} [mediaTypeHint=null] - 'movie' | 'tv' | 'episode' | null
+ * @returns {{ title: string, aliases: string[], tmdbMatches: Array<Object>, matchedSite: string } | null}
+ */
+export function lookupBangumiDataByProviderIds(providerIds, mediaTypeHint = null) {
+    if (!providerIds || typeof providerIds !== 'object' || !memoryCache?.items?.length || siteIdIndex.size === 0) {
+        return null;
+    }
+
+    const candidateIndices = new Set();
+    let matchedSite = '';
+
+    if (providerIds.tmdb) {
+        const tmdbId = String(providerIds.tmdb).trim().replace(/^(?:tv|movie)\//i, '');
+        const preferredPrefix = mediaTypeHint === 'movie' ? 'movie' : 'tv';
+        const keys = [
+            `tmdb:${preferredPrefix}/${tmdbId}`,
+            `tmdb:${tmdbId}`
+        ];
+        for (const key of keys) {
+            const list = siteIdIndex.get(key);
+            if (list && list.length > 0) {
+                list.forEach(idx => candidateIndices.add(idx));
+                matchedSite = 'tmdb';
+                break;
+            }
+        }
+    }
+
+    if (candidateIndices.size === 0 && providerIds.bangumi) {
+        const bgmId = String(providerIds.bangumi).trim();
+        const list = siteIdIndex.get(`bangumi:${bgmId}`);
+        if (list && list.length > 0) {
+            list.forEach(idx => candidateIndices.add(idx));
+            matchedSite = 'bangumi';
+        }
+    }
+
+    if (candidateIndices.size === 0) return null;
+
+    const aliasSet = new Set();
+    const zhCandidates = [];
+    const tmdbMatches = [];
+
+    for (const idx of candidateIndices) {
+        const item = memoryCache.items[idx];
+        if (!item) continue;
+        if (item.title) aliasSet.add(item.title);
+        if (item.titleTranslate) {
+            const zhHans = item.titleTranslate['zh-Hans'] || [];
+            const zhHant = item.titleTranslate['zh-Hant'] || [];
+            zhHans.forEach(t => { if (t) { zhCandidates.push(t); aliasSet.add(t); } });
+            zhHant.forEach(t => { if (t) { zhCandidates.push(simplized(t)); aliasSet.add(t); } });
+            for (const lang of Object.keys(item.titleTranslate)) {
+                const arr = item.titleTranslate[lang];
+                if (Array.isArray(arr)) {
+                    arr.forEach(t => { if (t) aliasSet.add(t); });
+                }
+            }
+        }
+        if (Array.isArray(item.sites)) {
+            for (const s of item.sites) {
+                if (s.site === 'tmdb' && s.id) {
+                    tmdbMatches.push({
+                        matchedSiteKey: 'tmdb',
+                        siteId: s.id,
+                        title: item.title || ''
+                    });
+                }
+            }
+        }
+    }
+
+    const aliases = [...aliasSet];
+    const primaryTitle = zhCandidates[0] || aliases[0] || '';
+
+    return {
+        title: primaryTitle,
+        aliases,
+        tmdbMatches,
+        matchedSite
+    };
+}
+
+/**
  * 释放本地数据内存缓存与磁盘缓存
  * 当动态关闭本地数据开关或主动清理缓存时调用，协助 V8 引擎进行垃圾回收并释放物理磁盘空间
  * @param {boolean} clearDisk - 是否同步清理物理磁盘文件
@@ -759,6 +877,7 @@ export function clearBangumiDataCache(clearDisk = false) {
         memoryCacheTime = 0; // 重置寿命时钟
         queryCache.clear(); // 释放查询缓存
         charInvertedIndex.clear(); // 释放倒排索引内存
+        siteIdIndex.clear(); // 释放站点 ID 索引内存
         const totalMemMB = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
         log("info", `[system] [Bangumi-Data] 内存缓存已主动释放 (原条目数: ${itemCount}，释放: ${memoryFootprintMB} MB，当前项目总占用: ${totalMemMB} MB)`);
         memoryFootprintMB = '0.00'; // 重置探针

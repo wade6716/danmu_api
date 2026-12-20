@@ -101,8 +101,32 @@ function normalizeHintMediaType(rawType) {
   if (/(纪录|documentary)/.test(text)) return 'documentary';
   if (/(综艺|真人秀|variety)/.test(text)) return 'variety';
   if (/(动漫|番剧|国漫|日番|动画|anime|animation|bangumi)/.test(text)) return 'anime';
+  if (text === 'episode' || text === 'ep') return 'episodic';
   if (/(电视剧|国产剧|美剧|韩剧|日剧|剧集|连续剧|series|drama|tv)/.test(text)) return 'series';
   return null;
+}
+
+/**
+ * 规范化外部数据源 ID 映射（兼容大小写键名如 Tmdb / tmdb / IMDb / imdb）
+ * @param {Object|null|undefined} rawIds
+ * @returns {Object}
+ */
+function normalizeProviderIds(rawIds) {
+  if (!rawIds || typeof rawIds !== 'object') return {};
+  const result = {};
+  const mapKey = (k) => String(k || '').trim().toLowerCase();
+  for (const [k, v] of Object.entries(rawIds)) {
+    if (v === null || v === undefined) continue;
+    const strVal = String(v).trim();
+    if (!strVal) continue;
+    const nk = mapKey(k);
+    if (nk === 'tmdb' || nk === 'tmdbid') result.tmdb = strVal;
+    else if (nk === 'imdb' || nk === 'imdbid') result.imdb = strVal;
+    else if (nk === 'tvdb' || nk === 'tvdbid') result.tvdb = strVal;
+    else if (nk === 'douban' || nk === 'doubanid') result.douban = strVal;
+    else if (nk === 'bangumi' || nk === 'bgmid' || nk === 'bangumiid') result.bangumi = strVal;
+  }
+  return result;
 }
 
 /**
@@ -193,8 +217,22 @@ export function parseMatchContext(body, rawFileName, cleanFileName, parsed) {
 
   // 4. 基于 videoDuration 推导时长类型线索
   const videoDuration = normalizeDurationSeconds(body?.videoDuration);
+  const explicitSeason = body?.season !== null && body?.season !== undefined && body?.season !== '' && Number.isInteger(Number(body.season))
+    ? Number(body.season)
+    : null;
+  const explicitEpisode = body?.episode !== null && body?.episode !== undefined && body?.episode !== '' && Number.isInteger(Number(body.episode))
+    ? Number(body.episode)
+    : null;
+  const episodeEnd = body?.episodeEnd !== null && body?.episodeEnd !== undefined && body?.episodeEnd !== '' && Number.isInteger(Number(body.episodeEnd))
+    ? Number(body.episodeEnd)
+    : null;
+  const effectiveSeason = explicitSeason !== null ? explicitSeason : (parsed?.season ?? null);
+  const effectiveEpisode = explicitEpisode !== null ? explicitEpisode : (parsed?.episode ?? null);
+
   let durationHint = null;
-  const isEpisodeMode = parsed?.season !== null && parsed?.season !== undefined && parsed?.episode !== null && parsed?.episode !== undefined;
+  const isEpisodeMode = explicitMediaType === 'movie'
+    ? false
+    : (effectiveSeason !== null && effectiveEpisode !== null) || explicitMediaType === 'episodic';
   if (videoDuration > 0) {
     if (isEpisodeMode) {
       if (videoDuration <= 600) {
@@ -212,23 +250,45 @@ export function parseMatchContext(body, rawFileName, cleanFileName, parsed) {
     }
   }
 
+  const explicitTitle = typeof body?.title === 'string' && body.title.trim() ? body.title.trim() : null;
+  const originalTitle = typeof body?.originalTitle === 'string' && body.originalTitle.trim() ? body.originalTitle.trim() : null;
   const explicitYear = Number.isInteger(Number(body?.year)) && Number(body?.year) >= 1900 ? Number(body.year) : null;
   const explicitSeasonYear = Number.isInteger(Number(body?.seasonYear)) && Number(body?.seasonYear) >= 1900 ? Number(body.seasonYear) : null;
   const explicitEpisodeCount = Number.isInteger(Number(body?.episodeCount)) && Number(body?.episodeCount) > 0 ? Number(body.episodeCount) : null;
   const explicitSeasonName = typeof body?.seasonName === 'string' && body.seasonName.trim() ? body.seasonName.trim() : null;
+  const providerIds = normalizeProviderIds(body?.providerIds);
+  const explicitPreferredPlatform = typeof body?.preferredPlatform === 'string' && body.preferredPlatform.trim()
+    ? body.preferredPlatform.trim()
+    : null;
+  const strictPlatform = body?.strictPlatform === true || body?.strictPlatform === 'true';
+  const rawMaxMatches = Number(body?.maxMatches);
+  const maxMatches = Number.isInteger(rawMaxMatches) && rawMaxMatches >= 1 ? Math.min(10, rawMaxMatches) : null;
+  const rawTimeoutMs = Number(body?.timeoutMs);
+  const timeoutMs = Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 1000 ? Math.min(15000, Math.round(rawTimeoutMs)) : null;
 
   return {
     rawFileName: rawText,
+    explicitTitle,
+    originalTitle,
+    explicitSeason,
+    explicitEpisode,
+    episodeEnd,
     videoDuration,
     mediaHint,
     mediaHintStrength,
+    explicitMediaType,
     durationHint,
     pathSeason,
     pathYear,
     explicitYear,
     explicitSeasonYear,
     explicitSeasonName,
-    explicitEpisodeCount
+    explicitEpisodeCount,
+    providerIds,
+    explicitPreferredPlatform,
+    strictPlatform,
+    maxMatches,
+    timeoutMs
   };
 }
 
@@ -493,11 +553,14 @@ export function scoreAnimeCandidate(candidate, context) {
     totalValidEpisodes = 0,
     isExactSeasonPrefer = false,
     isDefaultPrefer = false,
-    sourceOrderIndex = 0
+    sourceOrderIndex = 0,
+    episodeDuration = null,
+    cachedCommentCount = null
   } = candidate;
 
   const {
     queryTitle,
+    queryAliases = [],
     season = null,
     episode = null,
     year = null,
@@ -529,38 +592,50 @@ export function scoreAnimeCandidate(candidate, context) {
     breakdown.prefer = 80;
   }
 
-  // 2. 在主标题与别名中寻找最优的标题+季分析结果
+  // 2. 在主标题与别名中寻找最优的标题+季分析结果（同时支持查询主标题及外部 ID / originalTitle 扩展别名）
   const tmdbSeasonInfo = tmdbMeta?.seasons?.find(s => s.seasonNumber === season) || null;
   const effectiveSeasonName = matchContext.explicitSeasonName || tmdbSeasonInfo?.name || null;
 
   const candidateTitles = [anime.animeTitle, ...(Array.isArray(anime.aliases) ? anime.aliases : [])].filter(Boolean);
+  const effectiveQueries = [...new Set([
+    queryTitle,
+    matchContext.originalTitle,
+    ...(Array.isArray(queryAliases) ? queryAliases : [])
+  ].filter(Boolean))];
+
   let bestAnalysis = null;
   let bestIsPrimary = false;
+  let bestQueryIsPrimary = true;
   let bestTitleRank = -1;
 
-  for (let i = 0; i < candidateTitles.length; i++) {
-    const analysis = analyzeTitleSeason(candidateTitles[i], queryTitle, isMovieMode ? null : season, {
-      seasonName: effectiveSeasonName
-    });
-    if (analysis.titleMatchKind === 'none') continue;
+  for (let qIdx = 0; qIdx < effectiveQueries.length; qIdx++) {
+    const qTitle = effectiveQueries[qIdx];
+    const queryPenalty = qIdx === 0 ? 0 : 30;
+    for (let i = 0; i < candidateTitles.length; i++) {
+      const analysis = analyzeTitleSeason(candidateTitles[i], qTitle, isMovieMode ? null : season, {
+        seasonName: effectiveSeasonName
+      });
+      if (analysis.titleMatchKind === 'none') continue;
 
-    // 计算单条标题的相对质量用于选出最佳代表标题（主标题与别名区分）
-    const basePoints =
-      analysis.titleMatchKind === 'exact_base' ? (i === 0 ? 500 : 420) :
-      analysis.titleMatchKind === 'prefix' ? 350 : 150;
-    const seasonBonus =
-      analysis.seasonMatchKind === 'explicit' ? 500 :
-      analysis.seasonMatchKind === 'subtitle' ? 450 :
-      analysis.seasonMatchKind === 's1_implicit' ? 420 :
-      analysis.seasonMatchKind === 'unmarked' ? -120 :
-      analysis.seasonMatchKind === 'derivative' ? -600 :
-      analysis.seasonMatchKind === 'conflict' ? -800 : 0;
-    const rank = basePoints + seasonBonus;
+      // 计算单条标题的相对质量用于选出最佳代表标题（主标题与别名区分）
+      const basePoints =
+        analysis.titleMatchKind === 'exact_base' ? (i === 0 ? 500 : 420) :
+        analysis.titleMatchKind === 'prefix' ? 350 : 150;
+      const seasonBonus =
+        analysis.seasonMatchKind === 'explicit' ? 500 :
+        analysis.seasonMatchKind === 'subtitle' ? 450 :
+        analysis.seasonMatchKind === 's1_implicit' ? 420 :
+        analysis.seasonMatchKind === 'unmarked' ? -120 :
+        analysis.seasonMatchKind === 'derivative' ? -600 :
+        analysis.seasonMatchKind === 'conflict' ? -800 : 0;
+      const rank = basePoints + seasonBonus - queryPenalty;
 
-    if (rank > bestTitleRank) {
-      bestTitleRank = rank;
-      bestAnalysis = analysis;
-      bestIsPrimary = i === 0;
+      if (rank > bestTitleRank) {
+        bestTitleRank = rank;
+        bestAnalysis = analysis;
+        bestIsPrimary = i === 0;
+        bestQueryIsPrimary = qIdx === 0;
+      }
     }
   }
 
@@ -570,9 +645,9 @@ export function scoreAnimeCandidate(candidate, context) {
 
   // 标题基础分
   if (bestAnalysis.titleMatchKind === 'exact_base') {
-    breakdown.title = bestIsPrimary ? 500 : 420;
+    breakdown.title = (bestIsPrimary && bestQueryIsPrimary) ? 500 : 420;
   } else if (bestAnalysis.titleMatchKind === 'prefix') {
-    breakdown.title = 350;
+    breakdown.title = bestQueryIsPrimary ? 350 : 320;
   } else {
     breakdown.title = 150;
   }
@@ -629,14 +704,20 @@ export function scoreAnimeCandidate(candidate, context) {
   // 结合路径/字幕组/请求字段的媒体提示，以及 TMDB isAnimation 辅助提示
   let effectiveMediaHint = matchContext.mediaHint || null;
   let effectiveHintStrength = matchContext.mediaHintStrength || 'none';
-  if (!effectiveMediaHint && tmdbMeta && typeof tmdbMeta.isAnimation === 'boolean') {
+  if ((!effectiveMediaHint || effectiveMediaHint === 'episodic') && tmdbMeta && typeof tmdbMeta.isAnimation === 'boolean') {
     effectiveMediaHint = tmdbMeta.isAnimation ? 'anime' : 'series';
     effectiveHintStrength = 'medium';
   }
 
   if (effectiveMediaHint && candCat !== 'unknown') {
     const hintWeight = effectiveHintStrength === 'strong' ? 450 : 220;
-    if (candCat === effectiveMediaHint) {
+    if (effectiveMediaHint === 'episodic') {
+      if (candCat === 'movie' || candCat === 'ova') {
+        breakdown.mediaType -= 450;
+      } else {
+        breakdown.mediaType += 150;
+      }
+    } else if (candCat === effectiveMediaHint) {
       breakdown.mediaType += hintWeight;
     } else if (
       (effectiveMediaHint === 'anime' && (candCat === 'series' || candCat === 'variety' || candCat === 'short_drama')) ||
@@ -647,7 +728,7 @@ export function scoreAnimeCandidate(candidate, context) {
     }
   }
 
-  // 5. 视频时长线索分（低成本精准区分动漫 20min vs 真人剧 45min vs 电影 90min）
+  // 5. 视频时长线索分（粗粒度类型推导 + 分集级精确时长比对）
   if (matchContext.durationHint && candCat !== 'unknown') {
     const dHint = matchContext.durationHint;
     if (candCat === dHint) {
@@ -658,6 +739,23 @@ export function scoreAnimeCandidate(candidate, context) {
       (dHint === 'short_drama' && (candCat === 'series' || candCat === 'movie'))
     ) {
       breakdown.duration -= 220;
+    }
+  }
+
+  // 分集级精确时长匹配：直接按客户端片长重排候选（区分删减/未删减版、预告片与错集）
+  const candEpDuration = normalizeDurationSeconds(
+    episodeDuration ?? matchedEpisode?.videoDuration ?? matchedEpisode?.duration
+  );
+  if (matchContext.videoDuration > 0 && candEpDuration > 0) {
+    const durDiff = Math.abs(candEpDuration - matchContext.videoDuration);
+    const durRatio = durDiff / matchContext.videoDuration;
+    const maxTolerance = Math.max(90, Math.min(300, matchContext.videoDuration * 0.15));
+    if (durRatio <= 0.05 || durDiff <= 45) {
+      breakdown.duration += 260;
+    } else if (durRatio <= 0.12 || durDiff <= 90) {
+      breakdown.duration += 120;
+    } else if (durDiff > maxTolerance) {
+      breakdown.duration -= 320;
     }
   }
 
@@ -716,6 +814,13 @@ export function scoreAnimeCandidate(candidate, context) {
         breakdown.episode -= 40;
       }
     }
+  }
+
+  // 已知内存缓存为 0 弹幕的候选降权，促使自动降级到其他有弹幕的平台
+  if (cachedCommentCount === 0) {
+    breakdown.episode -= 250;
+  } else if (typeof cachedCommentCount === 'number' && cachedCommentCount >= 50) {
+    breakdown.episode += 30;
   }
 
   // 8. 平台优先级与 SOURCE_ORDER 顺序微调

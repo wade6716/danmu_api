@@ -405,8 +405,18 @@ async function handleRequest(req, env, deployPlatform, clientIp, ctx) {
     const videoUrl = url.searchParams.get('url');
     const segmentFlagParam = url.searchParams.get('segmentflag');
     const durationParam = url.searchParams.get('duration');
+    const targetDurationParam = url.searchParams.get('targetDuration');
+    const withRelatedParam = url.searchParams.get('withRelated');
+    const chConvertParam = url.searchParams.get('chConvert');
     const segmentFlag = segmentFlagParam === 'true' || segmentFlagParam === '1';
     const includeDuration = durationParam === 'true' || durationParam === '1';
+    const parsedTargetDuration = targetDurationParam !== null && targetDurationParam !== '' ? Number(targetDurationParam) : null;
+    const targetDuration = Number.isFinite(parsedTargetDuration) && parsedTargetDuration > 0 ? parsedTargetDuration : null;
+    const withRelated = withRelatedParam === null ? true : !(withRelatedParam === 'false' || withRelatedParam === '0');
+    const chConvert = chConvertParam !== null && chConvertParam !== '' && ['0', '1', '2'].includes(chConvertParam)
+      ? Number(chConvertParam)
+      : null;
+    const commentOptions = { targetDuration, withRelated, chConvert };
 
     // ⚠️ 限流设计说明：
     // 1. 先检查缓存，缓存命中时直接返回，不计入限流次数
@@ -419,7 +429,7 @@ async function handleRequest(req, env, deployPlatform, clientIp, ctx) {
       const cachedComments = getCommentCache(videoUrl);
       if (cachedComments !== null) {
         log("info", `[system] [Rate Limit] Cache hit for URL: ${videoUrl}, skipping rate limit check`);
-        return getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration);
+        return getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration, commentOptions);
       }
 
       // 缓存未命中，执行限流检查（如果 rateLimitMaxRequests > 0 则启用限流）
@@ -454,7 +464,7 @@ async function handleRequest(req, env, deployPlatform, clientIp, ctx) {
       }
 
       // 通过URL获取弹幕
-      return getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration);
+      return getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration, commentOptions);
     }
 
     // 否则通过commentId获取弹幕
@@ -474,7 +484,7 @@ async function handleRequest(req, env, deployPlatform, clientIp, ctx) {
       const cachedComments = getCommentCache(urlForComment);
       if (cachedComments !== null) {
         log("info", `[system] [Rate Limit] Cache hit for URL: ${urlForComment}, skipping rate limit check`);
-        return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration);
+        return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, commentOptions);
       }
     }
 
@@ -513,7 +523,7 @@ async function handleRequest(req, env, deployPlatform, clientIp, ctx) {
       log("info", `[system] [Rate Limit] IP ${clientIp} request count: ${recentRequests.length}/${globals.rateLimitMaxRequests}`);
     }
 
-    return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration);
+    return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, commentOptions);
   }
 
   // POST /api/v2/segmentcomment - 接收segment类的JSON请求体

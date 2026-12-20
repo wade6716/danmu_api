@@ -88,3 +88,83 @@ export async function getDoubanInfoByImdbId(imdbId) {
   const url = `/movie/imdb/${imdbId}`;
   return await doubanApiPost(url);
 }
+
+const DOUBAN_PROVIDER_META_CACHE = new Map();
+const DOUBAN_PROVIDER_META_TTL_MS = 30 * 60 * 1000;
+const DOUBAN_PROVIDER_META_MAX_SIZE = 200;
+
+export function clearDoubanProviderMetaCache() {
+  DOUBAN_PROVIDER_META_CACHE.clear();
+}
+
+/**
+ * 通过外部 providerIds（douban / imdb）按需解析豆瓣中文片名、原名、别名与年份
+ * @param {Object} providerIds - { douban, imdb }
+ * @returns {Promise<{doubanId: string, title: string, originalTitle: string, aliases: string[], year: number|null, isMovie: boolean}|null>}
+ */
+export async function getDoubanMetaByProviderIds(providerIds) {
+  if (!providerIds || typeof providerIds !== 'object') return null;
+  const doubanIdRaw = providerIds.douban ? String(providerIds.douban).trim() : '';
+  const imdbIdRaw = providerIds.imdb ? String(providerIds.imdb).trim() : '';
+  if (!doubanIdRaw && !imdbIdRaw) return null;
+
+  const cacheKey = `${doubanIdRaw}|${imdbIdRaw}`;
+  const cached = DOUBAN_PROVIDER_META_CACHE.get(cacheKey);
+  if (cached && (Date.now() - cached.timestamp) < DOUBAN_PROVIDER_META_TTL_MS) {
+    return cached.data;
+  }
+
+  try {
+    let targetDoubanId = doubanIdRaw;
+    if (!targetDoubanId && imdbIdRaw) {
+      const imdbResp = await getDoubanInfoByImdbId(imdbIdRaw);
+      const imdbData = typeof imdbResp?.data === 'string' ? JSON.parse(imdbResp.data) : imdbResp?.data;
+      const extracted = imdbData?.id ? String(imdbData.id).split('/').pop() : '';
+      if (extracted && /^\d+$/.test(extracted)) {
+        targetDoubanId = extracted;
+      }
+    }
+
+    if (!targetDoubanId) {
+      DOUBAN_PROVIDER_META_CACHE.set(cacheKey, { data: null, timestamp: Date.now() });
+      return null;
+    }
+
+    const detailResp = await getDoubanDetail(targetDoubanId);
+    const detail = typeof detailResp?.data === 'string' ? JSON.parse(detailResp.data) : detailResp?.data;
+    if (!detail || !detail.title) {
+      DOUBAN_PROVIDER_META_CACHE.set(cacheKey, { data: null, timestamp: Date.now() });
+      return null;
+    }
+
+    const aliasSet = new Set();
+    if (detail.title) aliasSet.add(String(detail.title).trim());
+    if (detail.original_title) aliasSet.add(String(detail.original_title).trim());
+    if (Array.isArray(detail.aka)) {
+      detail.aka.forEach(a => {
+        const s = String(a || '').trim();
+        if (s) aliasSet.add(s);
+      });
+    }
+
+    const parsedYear = detail.year && /^\d{4}$/.test(String(detail.year)) ? parseInt(detail.year, 10) : null;
+    const meta = {
+      doubanId: targetDoubanId,
+      title: String(detail.title).trim(),
+      originalTitle: String(detail.original_title || '').trim(),
+      aliases: [...aliasSet],
+      year: parsedYear,
+      isMovie: detail.type === 'movie' || detail.is_tv === false
+    };
+
+    if (DOUBAN_PROVIDER_META_CACHE.size >= DOUBAN_PROVIDER_META_MAX_SIZE) {
+      const oldestKey = DOUBAN_PROVIDER_META_CACHE.keys().next().value;
+      DOUBAN_PROVIDER_META_CACHE.delete(oldestKey);
+    }
+    DOUBAN_PROVIDER_META_CACHE.set(cacheKey, { data: meta, timestamp: Date.now() });
+    return meta;
+  } catch (error) {
+    log('warn', `[system] [douban] 按 providerIds 解析豆瓣元数据失败: ${error.message}`);
+    return null;
+  }
+}
