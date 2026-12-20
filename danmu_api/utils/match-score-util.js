@@ -1,5 +1,5 @@
 import { simplized } from './zh-util.js';
-import { normalizeSpaces, convertChineseNumber, extractAnimeYear } from './common-util.js';
+import { normalizeTitleForMatch as normalizeSpaces, convertChineseNumber, extractAnimeYear } from './common-util.js';
 
 // =====================
 // Emby 多候选智能匹配与多维打分引擎
@@ -643,6 +643,13 @@ export function scoreAnimeCandidate(candidate, context) {
     return { totalScore: -9999, breakdown, eligible: false };
   }
 
+  // 电影/无季集精确标题保护：避免 "某电影2" 续作被当作 "某电影" 命中
+  if (isMovieMode && episode === null) {
+    if (bestAnalysis.titleMatchKind !== 'exact_base' || (bestAnalysis.detectedSeason !== null && bestAnalysis.afterTitle !== '')) {
+      return { totalScore: -9999, breakdown, eligible: false };
+    }
+  }
+
   // 标题基础分
   if (bestAnalysis.titleMatchKind === 'exact_base') {
     breakdown.title = (bestIsPrimary && bestQueryIsPrimary) ? 500 : 420;
@@ -688,6 +695,10 @@ export function scoreAnimeCandidate(candidate, context) {
 
   // 4. 媒体类型结构与强媒体提示评分
   const candCat = mediaInfo.category;
+  const isConfirmedMovie =
+    matchContext.explicitMediaType === 'movie' ||
+    matchContext.mediaHint === 'movie' ||
+    matchContext.durationHint === 'movie';
   if (!isMovieMode && episode !== null) {
     // 剧集模式强烈排斥电影与 OVA
     if (candCat === 'movie' || candCat === 'ova') {
@@ -695,8 +706,8 @@ export function scoreAnimeCandidate(candidate, context) {
     }
   } else if (isMovieMode) {
     if (candCat === 'movie') {
-      breakdown.mediaType += 350;
-    } else if (candCat === 'series' || candCat === 'variety' || candCat === 'short_drama') {
+      breakdown.mediaType += isConfirmedMovie ? 350 : 150;
+    } else if (isConfirmedMovie && (candCat === 'series' || candCat === 'variety' || candCat === 'short_drama')) {
       breakdown.mediaType -= 700;
     }
   }
@@ -767,9 +778,14 @@ export function scoreAnimeCandidate(candidate, context) {
     if (isMovieMode || season === null || season === 1) {
       if (queryYear) {
         const diff = Math.abs(animeYear - queryYear);
-        if (diff === 0) breakdown.year = 400;
-        else if (diff === 1) breakdown.year = 150;
-        else breakdown.year = -350;
+        if (diff === 0) {
+          breakdown.year = 400;
+        } else if (!isExactSeasonPrefer) {
+          // 电影或第 1 季在双方均显式携带年份时严格校验年份一致，防止异年翻拍误匹配
+          return { totalScore: -9999, breakdown, eligible: false };
+        } else {
+          breakdown.year = -350;
+        }
       }
     } else {
       // S2+ 续季：优先使用 TMDB 该季的真实播出年或扩展字段 seasonYear
@@ -799,8 +815,8 @@ export function scoreAnimeCandidate(candidate, context) {
     else if (episodeMatchKind === 'episode_number') breakdown.episode += 180;
     else if (episodeMatchKind === 'array_index') breakdown.episode += 40;
 
-    // 剧集模式下，多集正片（>= 2 集）明显优于单集伪条目/电影片段
-    if (totalValidEpisodes >= 2) {
+    // 剧集模式下，多集正片（>= 2 集）明显优于单集伪条目/电影片段；本地单集上传按精确集号保留同等优先级
+    if (totalValidEpisodes >= 2 || (anime.source === 'local' && episodeMatchKind === 'exact_title')) {
       breakdown.episode += 120;
     }
 

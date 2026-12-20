@@ -1,12 +1,13 @@
 // language=CSS
 export const baseCssContent = /* css */ `
-/* 基础布局样式 — 参照 Bangumi-syncer 设计系统 */
+/* 基础布局样式 — 参照 Bangumi-syncer 柔和圆角设计风格 */
 
 /* ============ 全局重置 ============ */
 * {
     margin: 0;
     padding: 0;
     box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent; /* 消除移动端点击时的蓝色框 */
 }
 
 :root {
@@ -18,7 +19,6 @@ html {
     overflow-y: scroll;
     scrollbar-gutter: stable;
     background: var(--theme-page-bg);
-    color-scheme: light !important;
 }
 
 html.modal-open {
@@ -133,6 +133,7 @@ body::before {
     background: linear-gradient(90deg, transparent, var(--theme-accent-soft), transparent);
     animation: headerShimmer 4s linear infinite;
     pointer-events: none;
+    will-change: transform;
 }
 
 @keyframes headerShimmer {
@@ -147,6 +148,7 @@ body::before {
     pointer-events: none;
     font-weight: 500;
     animation: hdFloat linear both;
+    will-change: transform, opacity;
 }
 
 @keyframes hdFloat {
@@ -187,7 +189,6 @@ body::before {
     width: 100%;
     height: 100%;
     object-fit: cover;
-    border-radius: 12px;
 }
 
 .header h1 {
@@ -205,38 +206,39 @@ body::before {
 }
 
 .version-badge {
-    background: var(--theme-accent-soft);
-    color: var(--theme-accent);
-    padding: 3px 12px;
-    border-radius: 999px;
-    font-weight: 600;
-    font-size: 11px;
-    position: relative;
-    z-index: 1;
-    -webkit-backdrop-filter: blur(8px);
-    backdrop-filter: blur(8px);
-}
-
-.update-badge {
     background: var(--theme-accent);
     color: #ffffff;
     padding: 3px 12px;
     border-radius: 999px;
     font-weight: 600;
     font-size: 11px;
-    animation: pulse 2s infinite;
-    cursor: pointer;
-    text-decoration: none;
-    transition: transform 0.2s ease, box-shadow 0.2s ease;
     position: relative;
     z-index: 1;
-    -webkit-backdrop-filter: blur(8px);
-    backdrop-filter: blur(8px);
+}
+
+.update-badge {
+    background: var(--theme-accent-soft);
+    color: var(--theme-accent);
+    padding: 3px 12px;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 11px;
+    cursor: pointer;
+    text-decoration: none;
+    animation: badge-breathe 2.4s ease-in-out infinite;
+    transition: box-shadow 0.2s ease;
+    position: relative;
+    z-index: 1;
+    will-change: transform;
 }
 
 .update-badge:hover {
-    transform: scale(1.04);
     box-shadow: var(--app-shadow-sm);
+}
+
+@keyframes badge-breathe {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.05); }
 }
 
 .api-endpoint-badge {
@@ -251,11 +253,6 @@ body::before {
     z-index: 1;
     -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
-}
-
-@keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.6; }
 }
 
 /* ============ 内容区 ============ */
@@ -329,6 +326,9 @@ body::before {
 }
 
 .footer-bar-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     text-decoration: none;
     color: var(--theme-muted);
     transition: color 0.2s ease;
@@ -338,15 +338,9 @@ body::before {
     color: var(--theme-accent);
 }
 
-.github-link {
-    display: inline-flex;
-    align-items: center;
-}
-
-.github-icon {
-    width: 14px;
-    vertical-align: middle;
-    margin-right: 5px;
+/* 图标取正文色，不随链接文字弱化 */
+.footer-bar-link .ui-icon {
+    color: var(--theme-text);
 }
 
 /* ============ 响应式 ============ */
@@ -375,32 +369,5 @@ body::before {
     }
 }
 
-@media (max-width: 768px) {
-    body {
-        padding: 0;
-    }
-
-    .container {
-        border-radius: 0;
-        box-shadow: none;
-    }
-
-    .header {
-        padding: 12px 14px;
-    }
-
-    .content {
-        padding: 16px;
-    }
-
-    .logo {
-        width: 36px;
-        height: 36px;
-        font-size: 20px;
-    }
-
-    .header h1 {
-        font-size: 17px;
-    }
-}
 `;
+
