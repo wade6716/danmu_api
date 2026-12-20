@@ -1,13 +1,23 @@
-name: Build and Push Docker Image to Docker Hub
+name: Build and Push Docker Image to GHCR
 
 on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
-    if: github.repository == 'huangxd-/danmu_api'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：自定义镜像版本标签（留空则自动读取 globals.js 中的 VERSION）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -16,33 +26,44 @@ jobs:
     steps:
       # 检出代码
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
-      # 从 danmu_api/configs/globals.js 中读取版本号
-      - name: Read version from globals.js
-        id: version
+      # 从 danmu_api/configs/globals.js 读取版本号并规范化镜像名（GHCR 要求小写）
+      - name: Resolve version and image metadata
+        id: meta
         run: |
           VERSION=$(grep "VERSION:" danmu_api/configs/globals.js | sed -E "s/.*VERSION: '(.*)'.*/\1/")
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-      # 根据分支设置版本号后缀
-      - name: Set version suffix
-        run: |
-          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
-            echo "VERSION_TAG=${{ env.VERSION }}-test" >> $GITHUB_ENV
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          CUSTOM_TAG="${{ inputs.tag }}"
+          if [ -n "$CUSTOM_TAG" ]; then
+            VERSION_TAG="$CUSTOM_TAG"
+          elif [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            VERSION_TAG="${VERSION}-test"
           else
-            echo "VERSION_TAG=${{ env.VERSION }}" >> $GITHUB_ENV
+            VERSION_TAG="${VERSION}"
+          fi
+          IMAGE_NAME="ghcr.io/${OWNER_LOWER}/danmu-api"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE_NAME}:${VERSION_TAG}"
+              echo "${IMAGE_NAME}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=${IMAGE_NAME}:${VERSION_TAG}" >> "$GITHUB_OUTPUT"
           fi
 
-      # ✅ 先登录，再初始化 Buildx，避免拉取 BuildKit 镜像时触发匿名限速
-      - name: Login to Docker Hub
+      # 登录 GitHub Container Registry（使用内置 GITHUB_TOKEN，免配置额外 Secret）
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      # 登录后手动拉取，绕过匿名限速
-      - name: Pull BuildKit image
-        run: docker pull moby/buildkit:buildx-stable-1
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -50,15 +71,17 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # 构建并推送多架构镜像（linux/amd64, linux/arm64）
       - name: Build and Push Docker image
-        run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            docker buildx build --platform linux/amd64,linux/arm64 \
-              -t ${{ secrets.DOCKER_USERNAME }}/danmu-api:${{ env.VERSION_TAG }} \
-              -t ${{ secrets.DOCKER_USERNAME }}/danmu-api:latest \
-              --push .
-          else
-            docker buildx build --platform linux/amd64,linux/arm64 \
-              -t ${{ secrets.DOCKER_USERNAME }}/danmu-api:${{ env.VERSION_TAG }} \
-              --push .
-          fi
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version_tag }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
